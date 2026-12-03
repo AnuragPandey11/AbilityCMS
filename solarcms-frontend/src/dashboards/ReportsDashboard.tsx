@@ -190,7 +190,7 @@ export function ReportsDashboard(): JSX.Element {
               : "Any readings from any of your Plants' Devices, at the interval you choose."}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3 lg:shrink-0 lg:justify-end">
+        <div className="flex flex-wrap items-center gap-3 lg:min-w-0 lg:justify-end">
           <SegmentedControl
             label="Kind of report"
             size="lg"

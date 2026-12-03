@@ -315,7 +315,7 @@ export function PlantsDashboard(): JSX.Element {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 lg:shrink-0 lg:justify-end">
+        <div className="flex flex-wrap items-center gap-3 lg:min-w-0 lg:justify-end">
           {clients.length > 1 ? (
             <label className="flex items-center gap-2.5">
               <span className="whitespace-nowrap text-sm font-medium text-ink-muted">Client</span>

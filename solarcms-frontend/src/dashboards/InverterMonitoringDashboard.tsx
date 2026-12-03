@@ -487,7 +487,7 @@ export function InverterMonitoringDashboard(): JSX.Element {
             Comparison and ranking, within each Inverter variant.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3 lg:shrink-0 lg:justify-end">
+        <div className="flex flex-wrap items-center gap-3 lg:min-w-0 lg:justify-end">
           {/*
             One filter row, above everything it scopes. The measure applies to
             every comparison chart on the screen at once — a per-chart picker

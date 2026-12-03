@@ -227,11 +227,11 @@ export function PlantFilterBar(): JSX.Element | null {
                       isActive ? "bg-accent/[0.12]" : ""
                     }`}
                   >
-                    <span className="shrink-0 font-mono font-semibold text-accent">
+                    <span className="min-w-0 max-w-[60%] shrink-0 truncate font-mono font-semibold text-accent" title={plant.code}>
                       <Highlighted text={plant.code} query={text} />
                     </span>
-                    <span className="min-w-0 flex-1 truncate text-ink">
-                      <Highlighted text={plant.name} query={text} />
+                    <span className="min-w-0 flex-1 truncate text-ink" title={plant.name}>
+                      {plant.name !== plant.code ? <Highlighted text={plant.name} query={text} /> : null}
                     </span>
                     {client && filter.clientId === null ? (
                       <span className="max-w-[40%] shrink-0 truncate text-[11px] text-ink-muted">

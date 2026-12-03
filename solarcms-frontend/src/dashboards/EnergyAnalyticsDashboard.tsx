@@ -260,7 +260,7 @@ export function EnergyAnalyticsDashboard(): JSX.Element {
             {timezone ? `, in the Plant's time (${timezoneLabel(timezone)})` : ""}.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3 lg:shrink-0 lg:justify-end">
+        <div className="flex flex-wrap items-center gap-3 lg:min-w-0 lg:justify-end">
           <PlantPicker plants={plants} value={plantId} onChange={setPlantId} label="Plant" size="lg" />
         </div>
       </header>

@@ -585,7 +585,7 @@ export function StringAnalysisDashboard(): JSX.Element {
           )}
         </p>
       </div>
-      <div className="flex flex-wrap items-center gap-3 lg:shrink-0 lg:justify-end">
+      <div className="flex flex-wrap items-center gap-3 lg:min-w-0 lg:justify-end">
         {summary && inverters.length > 0 ? (
           <span title={summary.title} data-testid="string-summary">
             <Badge tone={summary.tone}>
