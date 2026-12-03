@@ -221,8 +221,11 @@ export function SelectBox({
   children,
   className = "",
   size = "md",
+  title,
 }: {
   label?: ReactNode;
+  /** The whole choice, as a tooltip — for when `display` is cut short. */
+  title?: string;
   /** What the closed control shows — the chosen option, styled. */
   display: ReactNode;
   value: string;
@@ -235,14 +238,14 @@ export function SelectBox({
 }): JSX.Element {
   const small = size === "sm";
   return (
-    <label className={`inline-flex items-center ${small ? "gap-2" : "gap-2.5"}`}>
+    <label className={`inline-flex min-w-0 max-w-full items-center ${small ? "gap-2" : "gap-2.5"}`} title={title}>
       {label ? (
         <span className={`whitespace-nowrap font-medium text-ink-muted ${small ? "text-xs" : "text-sm"}`}>
           {label}
         </span>
       ) : null}
       <span
-        className={`surface-tile relative inline-flex items-center justify-between rounded-control border border-slate-300 dark:border-line bg-white dark:bg-surface-raised shadow-[inset_0_1px_1px_rgba(0,0,0,0.03)] transition focus-within:ring-2 focus-within:ring-accent/40 hover:border-slate-400 dark:hover:border-line-strong ${
+        className={`surface-tile relative inline-flex min-w-0 items-center justify-between rounded-control border border-slate-300 dark:border-line bg-white dark:bg-surface-raised shadow-[inset_0_1px_1px_rgba(0,0,0,0.03)] transition focus-within:ring-2 focus-within:ring-accent/40 hover:border-slate-400 dark:hover:border-line-strong ${
           small ? "min-w-[10rem] gap-2 px-2.5 py-1.5 text-xs" : "min-w-[13rem] gap-3 px-3.5 py-2 text-sm"
         } ${className}`}
       >

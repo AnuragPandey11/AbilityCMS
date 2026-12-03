@@ -31,7 +31,7 @@ import type {
 } from "@/api/endpoints/revenue";
 import { Badge, Panel, SegmentedControl } from "@/components/ui";
 import { EmptyState, ErrorState, Skeleton, SkeletonChart } from "@/components/state";
-import { PlantPicker } from "@/components/domain";
+import { PlantPicker, plantLabel } from "@/components/domain";
 import { PageLink } from "@/components/layout/PageLink";
 import {
   IconCalendar,
@@ -217,9 +217,9 @@ function FleetTable({ rows, period }: { rows: FleetRevenueRow[]; period: Revenue
   const line = (row: FleetRevenueRow, rank: number | null) => (
     <tr key={row.plant_id} className="border-t border-line-soft">
       <td className={`${cell} w-8 text-xs text-ink-faint`}>{rank ?? ""}</td>
-      <td className={cell}>
-        <div className="text-sm font-medium text-ink">{row.name}</div>
-        <div className="text-[11px] text-ink-faint">
+      <td className={`${cell} max-w-[20rem]`} title={plantLabel(row)}>
+        <div className="truncate text-sm font-medium text-ink">{row.name}</div>
+        <div className="truncate text-[11px] text-ink-faint">
           <span className="font-mono">{row.code}</span>
           {row.client_name ? ` · ${row.client_name}` : ""}
         </div>
@@ -315,7 +315,7 @@ export function RevenueDashboard(): JSX.Element {
             Exported energy × the Plant's tariff — today, this month and this financial year (April to March).
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3 lg:shrink-0 lg:justify-end">
+        <div className="flex flex-wrap items-center gap-3 lg:min-w-0 lg:justify-end">
           <PlantPicker plants={plants} value={plantId} onChange={setPlantId} label="Plant" size="lg" />
         </div>
       </header>

@@ -40,6 +40,7 @@ import {
   isOnboarding,
   isRetired,
   retiredWord,
+  plantLabel,
 } from "@/components/domain";
 import { sourceLabel } from "@/components/dashboard/SlotValue";
 import { DataTable, type Column } from "@/components/tables/DataTable";
@@ -328,9 +329,9 @@ export function PortfolioDashboard(): JSX.Element {
       key: "code",
       header: "Plant",
       render: (plant) => (
-        <span>
+        <span className="block max-w-[24rem] truncate" title={plantLabel(plant)}>
           <span className="font-medium">{plant.code}</span>
-          <span className="ml-2 text-ink-muted">{plant.name}</span>
+          {plant.name && plant.name !== plant.code ? <span className="ml-2 text-ink-muted">{plant.name}</span> : null}
         </span>
       ),
       sortValue: (plant) => plant.code,
@@ -476,7 +477,7 @@ export function PortfolioDashboard(): JSX.Element {
             </p>
           ) : null}
         </div>
-        <div className="flex flex-wrap items-stretch gap-3 lg:shrink-0 lg:justify-end">
+        <div className="flex flex-wrap items-stretch gap-3 lg:min-w-0 lg:justify-end">
           <HeaderCell
             label="Plants online"
             title="Active Plants whose every Device is reporting with no Alarm open."

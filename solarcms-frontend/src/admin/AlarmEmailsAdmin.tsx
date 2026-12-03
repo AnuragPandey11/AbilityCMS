@@ -30,6 +30,7 @@ import { DataTable, type Column } from "@/components/tables/DataTable";
 import { formatDateTime } from "@/format/datetime";
 import { usePermission } from "@/auth/usePermission";
 import { useAuth } from "@/auth/AuthProvider";
+import { plantLabel } from "@/components/domain";
 
 /** What each choice means, in the words the reader is deciding with. */
 export const SEVERITY_CHOICES: { code: string; label: string }[] = [
@@ -225,7 +226,7 @@ export function AlarmEmailsAdmin(): JSX.Element {
   const rows = listQuery.data ?? [];
   const email = options.channels.find((channel) => channel.code === "email");
   const emailReady = email?.configured === true;
-  const plantName = new Map(options.plants.map((p) => [p.id, `${p.code} — ${p.name}`]));
+  const plantName = new Map(options.plants.map((p) => [p.id, plantLabel(p)]));
   const member: Member | undefined = options.members.find((m) => m.user_id === userId);
   // Exactly the Plants this person can see: never offer what the server refuses.
   const plantChoices = member
@@ -260,7 +261,9 @@ export function AlarmEmailsAdmin(): JSX.Element {
         row.plant_id === null ? (
           <span>Every Plant</span>
         ) : (
-          <span>{row.plant_code ? `${row.plant_code} — ${row.plant_name ?? ""}` : `Plant ${row.plant_id}`}</span>
+          <span className="block truncate" title={row.plant_code ? plantLabel({ code: row.plant_code, name: row.plant_name ?? "" }) : undefined}>
+            {row.plant_code ? plantLabel({ code: row.plant_code, name: row.plant_name ?? "" }) : `Plant ${row.plant_id}`}
+          </span>
         ),
       sortValue: (row) => row.plant_code ?? "",
     },

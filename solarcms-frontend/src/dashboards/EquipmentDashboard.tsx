@@ -726,7 +726,7 @@ export function EquipmentDashboard({ spec }: { spec: EquipmentSpec }): JSX.Eleme
           )}
         </p>
       </div>
-      <div className="flex flex-wrap items-center gap-3 lg:shrink-0 lg:justify-end">
+      <div className="flex flex-wrap items-center gap-3 lg:min-w-0 lg:justify-end">
         {chosen && !every ? <CommStatusPill status={chosen.comm_status} /> : null}
         {devices.length > 1 && chosen && !every ? (
           <SelectBox

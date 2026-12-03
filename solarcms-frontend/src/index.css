@@ -380,6 +380,12 @@
 
   body {
     @apply bg-surface text-ink antialiased;
+    /* A Plant or Device code is free text with no break in it
+       (SPINNING_AND_GENERAL_MILLS_750Kw: underscores do not wrap), so in any
+       box narrower than the code it ran out over its neighbours. A word too
+       long for its line now breaks instead. `break-word`, not `anywhere`: it
+       leaves min-content alone, so nothing that fits today wraps differently. */
+    overflow-wrap: break-word;
   }
 
   /* Selected text takes the brand, faintly, rather than the OS blue. */

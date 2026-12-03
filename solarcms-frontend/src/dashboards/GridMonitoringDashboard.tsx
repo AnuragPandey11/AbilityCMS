@@ -339,7 +339,7 @@ export function GridMonitoringDashboard(): JSX.Element {
           )}
         </p>
       </div>
-      <div className="flex flex-wrap items-center gap-3 lg:shrink-0 lg:justify-end">
+      <div className="flex flex-wrap items-center gap-3 lg:min-w-0 lg:justify-end">
         {headline ? <CommStatusPill status={headline.comm_status} /> : null}
         {meters.length > 1 && headline ? (
           <SelectBox

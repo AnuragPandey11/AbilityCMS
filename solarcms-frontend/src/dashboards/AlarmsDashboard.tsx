@@ -34,6 +34,7 @@ import {
   PlantPicker,
   SeverityBadge,
   alarmSortValue,
+  plantLabel,
 } from "@/components/domain";
 import { formatDateTime } from "@/format/datetime";
 import { formatNumber } from "@/format/value";
@@ -125,9 +126,9 @@ export function AlarmsDashboard(): JSX.Element {
       if (!plant) return <span className="text-ink-faint">—</span>;
       const client = filter.enabled && filter.clientId === null ? filter.clientOf(plant.id) : undefined;
       return (
-        <span className="flex flex-col leading-tight" title={plant.name}>
-          <span className="font-mono text-xs">{plant.code}</span>
-          {client ? <span className="text-[11px] text-ink-faint">{client.label}</span> : null}
+        <span className="flex min-w-0 max-w-full flex-col leading-tight" title={plantLabel(plant)}>
+          <span className="truncate font-mono text-xs">{plant.code}</span>
+          {client ? <span className="truncate text-[11px] text-ink-faint">{client.label}</span> : null}
         </span>
       );
     },

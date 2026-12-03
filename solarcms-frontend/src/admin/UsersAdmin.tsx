@@ -33,6 +33,7 @@ import { formatDateTime } from "@/format/datetime";
 import { usePermission } from "@/auth/usePermission";
 import { useAuth } from "@/auth/AuthProvider";
 import { TabChecklist } from "./TabChecklist";
+import { plantLabel } from "@/components/domain";
 
 /** Deliberately excludes super_admin: a Client Admin cannot mint a platform admin. */
 const ASSIGNABLE_ROLES = ["admin", "employee", "guest"] as const;
@@ -768,7 +769,7 @@ function ManagePanel({
                       )
                     }
                   />
-                  {plant.code} — {plant.name}
+                  <span className="min-w-0 truncate" title={plantLabel(plant)}>{plantLabel(plant)}</span>
                 </label>
               ))
             )}

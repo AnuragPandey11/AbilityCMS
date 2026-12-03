@@ -223,7 +223,7 @@ export function MeteorologicalDashboard(): JSX.Element {
           )}
         </p>
       </div>
-      <div className="flex flex-wrap items-center gap-3 lg:shrink-0 lg:justify-end">
+      <div className="flex flex-wrap items-center gap-3 lg:min-w-0 lg:justify-end">
         {station ? <CommStatusPill status={station.comm_status} /> : null}
         {stations.length > 1 && station ? (
           <SelectBox

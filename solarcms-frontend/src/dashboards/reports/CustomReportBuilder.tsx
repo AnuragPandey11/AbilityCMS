@@ -41,6 +41,7 @@ import { QUICK_REPORT_LIMIT, asDefinition } from "./quickReportRules";
 import { useQuickReports } from "./useQuickReports";
 import { ReportPreview } from "./ReportPreview";
 import { MAX_CUSTOM_DAYS, ReportPeriodPicker } from "./ReportPeriodPicker";
+import { plantLabel } from "@/components/domain";
 
 /** The server's own limit on columns (`CustomReportDefinition.series`). */
 const MAX_COLUMNS = 60;
@@ -535,12 +536,12 @@ export function CustomReportBuilder({
                       type="button"
                       aria-pressed={on}
                       onClick={() => togglePlant(plant.id)}
-                      className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
+                      className={`max-w-[18rem] truncate rounded-full border px-3 py-1 text-xs font-medium transition ${
                         on
                           ? "border-accent/60 bg-accent/10 text-accent"
                           : "border-line text-ink-muted hover:border-accent/40 hover:text-ink"
                       }`}
-                      title={plant.code}
+                      title={plantLabel(plant)}
                     >
                       {plant.name}
                     </button>

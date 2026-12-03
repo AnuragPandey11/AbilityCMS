@@ -386,6 +386,16 @@ export function PeriodPicker({
 }
 
 /** Lists only the Plants in `/auth/me` → `plants[]` (A-2). */
+/** A Plant's name, unless it only repeats the code (commissioning names a Plant after its code). */
+function hasOwnName(plant: { code: string; name: string }): boolean {
+  return plant.name.trim() !== "" && plant.name !== plant.code;
+}
+
+/** `CODE — Name`, or the code alone when the name repeats it. */
+export function plantLabel(plant: { code: string; name: string }): string {
+  return hasOwnName(plant) ? `${plant.code} — ${plant.name}` : plant.code;
+}
+
 export function PlantPicker({
   plants,
   value,
@@ -415,7 +425,7 @@ export function PlantPicker({
       ) : null}
       {plants.map((plant) => (
         <option key={plant.id} value={plant.id}>
-          {plant.code} — {plant.name}
+          {plantLabel(plant)}
         </option>
       ))}
     </>
@@ -428,13 +438,22 @@ export function PlantPicker({
         value={value === null ? "" : String(value)}
         onChange={(next) => onChange(next === "" ? null : Number(next))}
         size={size === "md" ? "sm" : "md"}
-        className={size === "md" ? "min-w-[12rem]" : "min-w-[15rem]"}
+        // Capped, and cut with an ellipsis past the cap: a Plant's code and
+        // name are free text, and uncapped this control grew to the whole of
+        // `SPINNING_AND_GENERAL_MILLS_750Kw — SPINNING_AND_GENERAL_MILLS_750Kw`
+        // and crushed the page title beside it into one word per line.
+        className={size === "md" ? "min-w-[12rem] max-w-[20rem]" : "min-w-[15rem] max-w-[24rem]"}
+        title={current ? plantLabel(current) : undefined}
         display={
           current ? (
             <>
               <span className="font-mono font-semibold text-accent">{current.code}</span>
-              <span className="text-ink-muted"> — </span>
-              {current.name}
+              {hasOwnName(current) ? (
+                <>
+                  <span className="text-ink-muted"> — </span>
+                  {current.name}
+                </>
+              ) : null}
             </>
           ) : (
             <span className="text-ink-muted">
