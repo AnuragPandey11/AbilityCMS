@@ -960,9 +960,18 @@ export function SinglePlantDashboard(): JSX.Element {
       */}
       <HeaderContent>
         <div className="flex min-w-0 items-center gap-x-3">
-          <h1 className="flex min-w-0 items-baseline gap-2">
-            <span className="shrink-0 font-mono text-xl font-bold tracking-tight text-ink">{plant.code}</span>
-            <span className="hidden truncate text-base font-medium text-ink-muted sm:inline">{plant.name}</span>
+          {/*
+            The code truncates rather than holding its width: `shrink-0` on a
+            long code (SPINNING_AND_GENERAL_MILLS_750Kw) let it spill out of the
+            heading and under the status pill beside it. The name gives way
+            first (its shrink weight is far larger), and the whole heading is in
+            the tooltip once either is cut.
+          */}
+          <h1 className="flex min-w-0 items-baseline gap-2" title={plant.name && plant.name !== plant.code ? `${plant.code} — ${plant.name}` : plant.code}>
+            <span className="min-w-0 truncate font-mono text-xl font-bold tracking-tight text-ink">{plant.code}</span>
+            {plant.name && plant.name !== plant.code ? (
+              <span className="hidden min-w-0 shrink-[1000] truncate text-base font-medium text-ink-muted sm:inline">{plant.name}</span>
+            ) : null}
           </h1>
           {/*
             The control, not the badge beside it: `PlantStatusControl` already
