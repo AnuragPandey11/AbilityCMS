@@ -23,6 +23,7 @@ import {
   laneLayout,
   laneTitle,
   peakMagnitude,
+  dashFor,
   slotFor,
   stateAt,
   type LaneInput,
@@ -256,3 +257,33 @@ describe("rescaling a reading to its own peak", () => {
   });
 });
 
+
+describe("dashFor — telling apart more lines than the palette has colours", () => {
+  const strings = Array.from({ length: 24 }, (_, i) => ({
+    key: `pv${i + 1}`,
+    label: `PV${i + 1}`,
+    unit: "A",
+    kind: "analog" as const,
+  }));
+
+  it("keeps the first eight solid, so every screen with eight readings or fewer is unchanged", () => {
+    for (let n = 1; n <= 8; n += 1) expect(dashFor(strings, `pv${n}`)).toBe("solid");
+  });
+
+  it("draws the next eight dashed and the eight after dotted", () => {
+    expect(dashFor(strings, "pv9")).toBe("dashed");
+    expect(dashFor(strings, "pv16")).toBe("dashed");
+    expect(dashFor(strings, "pv17")).toBe("dotted");
+    expect(dashFor(strings, "pv24")).toBe("dotted");
+  });
+
+  it("never gives two strings the same colour and the same line", () => {
+    const looks = strings.map((s) => `${slotFor(strings, s.key)}|${dashFor(strings, s.key)}`);
+    expect(new Set(looks).size).toBe(24);
+  });
+
+  it("leaves a screen's own colour solid", () => {
+    const own = [...strings, { key: "mine", label: "Mine", unit: "A", kind: "analog" as const, slot: 3 }];
+    expect(dashFor(own, "mine")).toBe("solid");
+  });
+});

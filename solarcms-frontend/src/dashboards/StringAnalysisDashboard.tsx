@@ -1,7 +1,8 @@
 /**
  * `string_analysis` — every PV string of every Inverter at once, coloured by
  * what it is doing. The client's reference screen (30 Sep 2026): a heatmap of
- * Inverter × string, and one Inverter's strings in detail below it.
+ * Inverter × string, one Inverter's strings in detail below it, and the same
+ * Inverter's strings over time on one graph (`strings/StringTrends`).
  *
  * ── Where the colours come from ─────────────────────────────────────────────
  * Not from here. `GET /plants/{id}/strings` returns each string's latest
@@ -48,6 +49,7 @@ import { useLiveSocket } from "@/live/LiveSocket";
 import { useFilteredPlantScope } from "@/state/usePlantScope";
 import { DEFAULT_TIMEZONE, formatTime, timezoneLabel } from "@/format/datetime";
 import { formatNumber, formatValue } from "@/format/value";
+import { StringTrends } from "./strings/StringTrends";
 
 // ── The five states ─────────────────────────────────────────────────────────
 
@@ -674,6 +676,17 @@ export function StringAnalysisDashboard(): JSX.Element {
             setShowInspector(false);
             setDrawerOpen(true);
           }}
+        />
+      ) : null}
+
+      {/* The same Inverter's strings over time, chosen by the same switcher.
+          Keyed on the Inverter so another one starts its menu and zoom afresh. */}
+      {selected ? (
+        <StringTrends
+          key={selected.device_id}
+          inverter={selected}
+          device={selectedDevice}
+          timezone={timezone}
         />
       ) : null}
 
