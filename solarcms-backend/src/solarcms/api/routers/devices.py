@@ -17,7 +17,7 @@ from solarcms.api.deps import CurrentUser, SessionDep, require_permission
 from solarcms.api.patching import patch_assignments
 from solarcms.cache import live
 from solarcms.cache.live import invalidate_resolution
-from solarcms.domain.assumptions import SOURCE_KEY_ALIASES
+from solarcms.domain.assumptions import TAG_SPECS, alias_for
 from solarcms.domain.binding_changes import binding_changes
 from solarcms.domain.commissioning import own_topic_of, string_topic_owner
 from solarcms.domain.decoding import TopicPattern, collector_in_topic
@@ -301,19 +301,36 @@ async def unmapped_keys(
     `suggested_tag_code` is the registry's own alias for that key where one
     exists — the client's sheet spells it "AMBINT TEMP." and the canonical Tag is
     AMBIENT_TEMPERATURE. A suggestion only: the binding is the authority.
+
+    ⚠ The Device's Type decides the suggestion (`alias_for`), as it does in
+    commissioning and discovery. Read from the global table alone, an
+    Inverter's `I1`..`I28`/`P1`..`P28` — its PV string inputs, aliased on
+    INVERTER and SMB only — had no suggestion at all and the screen said "no
+    matching Tag", and its `VRY` was offered as the 11 kV `HV_VOLTAGE_RY`.
     """
-    exists = (await session.execute(
-        text("SELECT 1 FROM devices WHERE id = :id"), {"id": device_id})).first()
-    if exists is None:
+    type_code = (await session.execute(text("""
+        SELECT dt.code
+          FROM devices d
+          JOIN device_models dm ON dm.id = d.device_model_id
+          JOIN device_types dt  ON dt.id = dm.device_type_id
+         WHERE d.id = :id
+    """), {"id": device_id})).scalar()
+    if type_code is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
     keys = await live.read_unmapped_keys(device_id)
     return {
         "device_id": device_id,
         "keys": [
-            {"source_key": key, "suggested_tag_code": SOURCE_KEY_ALIASES.get(key)}
+            {"source_key": key, "suggested_tag_code": _suggestion(key, type_code)}
             for key in keys
         ],
     }
+
+
+def _suggestion(source_key: str, type_code: str) -> str | None:
+    """The catalogue Tag a key on this Type of Device most likely means, if any."""
+    suggested = alias_for(source_key, type_code)
+    return suggested if suggested in TAG_SPECS else None
 
 
 @router.delete("/devices/{device_id}/unmapped-keys", dependencies=[pages.BINDINGS_REPLACE],
