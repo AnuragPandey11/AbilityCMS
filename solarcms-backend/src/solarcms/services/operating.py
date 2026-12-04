@@ -24,7 +24,7 @@ see (migrations 0008/0010).
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -467,3 +467,76 @@ async def device_operating_status(
         **(await _operating(
             session, list(rows), tag_code, _zone(found.timezone), moment, whose="Inverter")),
     }
+
+
+# ── Start and stop over a run of days (custom reports) ───────────────────────
+
+# Raw readings are kept thirty days; a day older than this keeps the minute the
+# fold found rather than asking `_exact` for rows that are gone.
+EXACT_WITHIN = timedelta(days=29)
+
+
+@dataclass(frozen=True, slots=True)
+class DayTimes:
+    """One Plant-local day's start and stop, as the Plant Status card states them."""
+
+    day: date
+    start: datetime | None
+    start_observed: bool
+    stop: datetime | None
+    stop_observed: bool
+
+
+async def plant_inverters(session: AsyncSession, plant_id: int) -> list[Any]:
+    """The Devices whose summed output decides a Plant's start and stop."""
+    type_code, tag_code = PLANT_OPERATING_SOURCE
+    return await _devices(session, plant_id, type_code, tag_code)
+
+
+async def operating_days(
+    session: AsyncSession, devices: list[Any], timezone: str | None,
+    first_day: date, last_day: date, now: datetime,
+) -> list[DayTimes]:
+    """Each day's start and stop from `first_day` to `last_day`, by the card's rule.
+
+    One read of the whole span — from the midnight before `first_day`, so a run
+    carried across that midnight is recognised as one and not as a start — and
+    each day folded on its own, exactly as `_operating` folds today and
+    yesterday. A day's times are pinned to the second where raw readings are
+    still kept, and stay at the minute beyond that.
+    """
+    if not devices or last_day < first_day:
+        return []
+    zone = _zone(timezone)
+    _, tag_code = PLANT_OPERATING_SOURCE
+    start = _midnight(first_day - timedelta(days=1), zone)
+    end = min(_midnight(last_day + timedelta(days=1), zone), now + BUCKET)
+    series, _ = await _series(session, devices, tag_code, "sum", start, end)
+    by_day: dict[date, list[tuple[datetime, float | None]]] = {}
+    for at, value in series:
+        by_day.setdefault(at.astimezone(zone).date(), []).append((at, value))
+
+    gap = _gap(devices)
+    out: list[DayTimes] = []
+    previous = operating_day(by_day.get(first_day - timedelta(days=1), []))
+    day = first_day
+    while day <= last_day:
+        folded = operating_day(by_day.get(day, []))
+        carried = carried_over_midnight(previous, folded, gap)
+        if _midnight(day, zone) >= now - EXACT_WITHIN:
+            folded = replace(
+                folded,
+                start=await _exact(session, devices, tag_code, folded.start, "start"),
+                stop=await _exact(session, devices, tag_code, folded.stop, "stop"),
+            )
+        out.append(DayTimes(
+            day=day,
+            # A run carried over midnight did not start that day (`carried_over_midnight`).
+            start=None if carried else folded.start,
+            start_observed=_observed(folded.start, folded.start_after, gap),
+            stop=folded.stop,
+            stop_observed=_observed(folded.stop, folded.stop_after, gap),
+        ))
+        previous = folded
+        day += timedelta(days=1)
+    return out

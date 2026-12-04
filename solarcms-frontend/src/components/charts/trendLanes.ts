@@ -224,6 +224,27 @@ export function slotFor(options: readonly LaneInput[], key: string): number {
   return (index < 0 ? 0 : index) % PALETTE_SLOTS;
 }
 
+/** How a line is drawn beside its colour. */
+export type LineDash = "solid" | "dashed" | "dotted";
+
+/**
+ * A reading's line style: solid for the first eight analog readings in the
+ * option list, dashed for the next eight, dotted for the eight after — so a
+ * chart with more readings than palette slots (an Inverter's 24 strings) never
+ * draws two lines that look the same, where a screen asks for it
+ * (`LanedTrendChart`'s `distinguishBeyondPalette`). A screen that gave its own slot keeps a
+ * solid line: it has chosen its colours already. On the option list, like the
+ * colour, so ticking one string never restyles another.
+ */
+export function dashFor(options: readonly LaneInput[], key: string): LineDash {
+  const option = options.find((candidate) => candidate.key === key);
+  if (option?.slot !== undefined) return "solid";
+  const analog = options.filter((candidate) => candidate.kind === "analog");
+  const index = analog.findIndex((candidate) => candidate.key === key);
+  if (index < 0) return "solid";
+  return (["solid", "dashed", "dotted"] as const)[Math.floor(index / PALETTE_SLOTS) % 3];
+}
+
 // ── Reading a value off the chart ────────────────────────────────────────────
 
 /**
