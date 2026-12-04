@@ -7,6 +7,7 @@ import { ThemeProvider } from "@/theme/ThemeProvider";
 import { LiveSocketProvider } from "@/live/LiveSocket";
 import { AppRoutes } from "@/routes";
 import { SignInScreen } from "@/components/layout/SignInScreen";
+import { SaveFeedback } from "@/components/ui/SaveFeedback";
 import { isApiError } from "@/api/problem";
 import "./index.css";
 
@@ -35,6 +36,8 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
               <AppRoutes />
               {/* Over the routes, so it outlasts the login page it starts on. */}
               <SignInScreen />
+              {/* Every save in the application ends in a tick or a reason. */}
+              <SaveFeedback />
             </LiveSocketProvider>
           </AuthProvider>
         </BrowserRouter>

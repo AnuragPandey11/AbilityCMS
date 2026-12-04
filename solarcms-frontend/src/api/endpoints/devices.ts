@@ -98,10 +98,16 @@ export async function replaceBindings(
  * read into a Tag or the Tag is already read from another key. A range left out
  * is the Tag's own, as commissioning seeds it.
  */
-export async function addBinding(deviceId: number, body: BindingUpsert): Promise<Binding> {
+export async function addBinding(
+  deviceId: number,
+  body: BindingUpsert,
+  // For a caller that handles a refusal as part of its own flow (see
+  // `RequestOptions.quietStatuses`).
+  options: { quietStatuses?: readonly number[] } = {},
+): Promise<Binding> {
   return parse(
     BindingSchema,
-    await request(`/devices/${deviceId}/bindings`, { method: "POST", body }),
+    await request(`/devices/${deviceId}/bindings`, { method: "POST", body, ...options }),
     `POST /devices/${deviceId}/bindings`,
   );
 }
@@ -233,6 +239,9 @@ export async function deleteDevice(
   return (await request(`/devices/${deviceId}`, {
     method: "DELETE",
     params: { force },
+    // The first, unforced attempt on a Device with Readings is refused (409)
+    // so the screen can ask again; that is a question, not a failure.
+    quietStatuses: force ? [] : [409],
   })) as { deleted: number; code: string; readings_deleted: number };
 }
 

@@ -25,6 +25,7 @@
 
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { IconClose } from "@/components/icons";
+import { SaveAnnouncer, useSaveAnnouncerHost } from "@/components/ui/SaveFeedback";
 
 /**
  * Page-scroll locking, counted rather than remembered per drawer.
@@ -91,6 +92,10 @@ export function Drawer({
   // drawer that drops focus to <body> sends a keyboard user back to the top of
   // the document for every glance at a detail panel.
   const returnFocusTo = useRef<HTMLElement | null>(null);
+  // While open, a save's "Saved" is spoken from inside this dialog: outside an
+  // aria-modal dialog a live region is not announced (`SaveAnnouncer`).
+  const announcerHost = useId();
+  useSaveAnnouncerHost(announcerHost, open);
 
   useEffect(() => {
     if (!open) return;
@@ -163,6 +168,7 @@ export function Drawer({
         >
           {children}
         </div>
+        <SaveAnnouncer host={announcerHost} />
 
         {footer ? (
           <footer className="shrink-0 border-t border-line px-4 py-2.5">{footer}</footer>

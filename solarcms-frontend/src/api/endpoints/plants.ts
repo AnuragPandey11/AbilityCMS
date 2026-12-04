@@ -339,6 +339,9 @@ export async function changePlantStatus(
   return (await request(`/plants/${plantId}/status`, {
     method: "POST",
     body: { status, force: options.force ?? false, note: options.note ?? null },
+    // The unforced 409 is the readiness gate: every caller lists the blocking
+    // issues beside it and offers "Activate anyway", so it is not a failure.
+    quietStatuses: options.force ? [] : [409],
   })) as { id: number; status: string; changed: boolean };
 }
 

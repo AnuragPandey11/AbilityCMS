@@ -17,6 +17,9 @@ import * as devicesApi from "@/api/endpoints/devices";
 import { isApiError } from "@/api/problem";
 
 // The server's `STRING_TOPIC_DEVICE_SUFFIX`, `_STRING\d*`, anchored the same way.
+/** The refusals `moveToOwnTopic` treats as "skip this key" (every 4xx it can get). */
+const CLIENT_REFUSALS: readonly number[] = [400, 403, 404, 409, 422];
+
 const STRING_TOPIC = /^(.+?)_STRING\d*$/;
 
 /** The Device whose PV strings a topic carries: `INVERTER_1_STRING16` → `INVERTER_1`. */
@@ -81,7 +84,9 @@ export async function moveToOwnTopic(
   const result: MoveResult = { mapped: 0, skipped: [] };
   for (const binding of bindings) {
     try {
-      await devicesApi.addBinding(deviceId, binding);
+      // A key already read into a Tag is skipped and named in the result, so
+      // its refusal is not a failure to announce.
+      await devicesApi.addBinding(deviceId, binding, { quietStatuses: CLIENT_REFUSALS });
       result.mapped += 1;
     } catch (err) {
       if (isApiError(err) && err.status >= 400 && err.status < 500) {

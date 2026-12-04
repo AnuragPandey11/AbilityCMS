@@ -99,6 +99,9 @@ vi.mock("@/api/endpoints/discovery", () => ({ ignoreTopic: vi.fn(async () => und
 
 import { DataIssuesAdmin } from "@/admin/dataIssues/DataIssuesAdmin";
 
+// A key it cannot map is skipped and named, so its refusal is no save notice.
+const QUIET_SKIPS = { quietStatuses: expect.arrayContaining([409, 422]) };
+
 function renderScreen() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
@@ -143,7 +146,7 @@ describe("Data Issues: an Inverter and its string topic", () => {
     expect(devices.updateDevice).toHaveBeenCalledWith(1, { source_address: `${MCR}/INVERTER_1` });
     expect(devices.addDeviceTopic).toHaveBeenCalledWith(
       1, `${MCR}/INVERTER_1_STRING`, "Kept as its string topic when moved to its own topic");
-    expect(devices.addBinding).toHaveBeenCalledWith(1, { source_key: "PAC", tag_code: "AC_ACTIVE_POWER" });
+    expect(devices.addBinding).toHaveBeenCalledWith(1, { source_key: "PAC", tag_code: "AC_ACTIVE_POWER" }, QUIET_SKIPS);
     expect(await screen.findByRole("status")).toHaveTextContent(
       "INVERTER_1 moved to its own topic, with its string topic still attached, and 2 reading(s) mapped.");
   });

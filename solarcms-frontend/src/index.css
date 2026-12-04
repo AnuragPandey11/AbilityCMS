@@ -733,3 +733,44 @@
     transform: scale(3.2);
   }
 }
+
+/**
+ * The save notice (`components/ui/SaveFeedback`): the card rises in, then the
+ * ring and the tick (or cross) draw themselves, the tick a beat after the ring
+ * so the eye lands on it last. `pathLength="1"` on both shapes makes a dash of
+ * 1 their whole length, whatever the geometry. Outside a layer, like the chart
+ * motion's keyframes, so nothing purges it.
+ */
+.save-toast-in {
+  animation: save-toast-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.save-mark-ring,
+.save-mark-stroke {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+}
+.save-mark-ring {
+  animation: save-mark-draw 360ms ease-out both;
+}
+.save-mark-stroke {
+  animation: save-mark-draw 300ms 240ms ease-out both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .save-toast-in,
+  .save-mark-ring,
+  .save-mark-stroke,
+  .save-mark-pending {
+    animation: none;
+  }
+}
+@keyframes save-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+}
+@keyframes save-mark-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+}

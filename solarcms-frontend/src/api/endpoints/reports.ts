@@ -294,6 +294,9 @@ export async function requestRun(
 ): Promise<{ run_id: number; state: string; created_at: string }> {
   const body = await request("/reports/runs", {
     method: "POST",
+    // 409 is "no ABT Meter here", which the Reports screen shows as the rule
+    // it is (I-11), not as a save that failed.
+    quietStatuses: [409],
     params: {
       definition_id: definitionId,
       period_start: periodStart,

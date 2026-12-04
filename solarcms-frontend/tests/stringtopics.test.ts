@@ -24,6 +24,9 @@ import {
   stringTopicOwner,
 } from "@/admin/stringTopics";
 
+// A key it cannot map is skipped and named, so its refusal is no save notice.
+const QUIET_SKIPS = { quietStatuses: expect.arrayContaining([409, 422]) };
+
 const OWN = "SCMS/V1/VARDHMAN_GROUP/SPINNING_AND_GENERAL_MILLS/MCR/INVERTER_1";
 const STRINGS = `${OWN}_STRING`;
 
@@ -82,8 +85,8 @@ describe("moving an Inverter to its own topic", () => {
     expect(devices.updateDevice).toHaveBeenCalledWith(1, { source_address: OWN });
     expect(devices.addDeviceTopic).toHaveBeenCalledWith(
       1, STRINGS, "Kept as its string topic when moved to its own topic");
-    expect(devices.addBinding).toHaveBeenCalledWith(1, bindings[0]);
-    expect(devices.addBinding).toHaveBeenCalledWith(1, bindings[1]);
+    expect(devices.addBinding).toHaveBeenCalledWith(1, bindings[0], QUIET_SKIPS);
+    expect(devices.addBinding).toHaveBeenCalledWith(1, bindings[1], QUIET_SKIPS);
     // The topic first: the string topic cannot be attached while it is the primary.
     const order = (fn: { mock: { invocationCallOrder: number[] } }) => fn.mock.invocationCallOrder[0] ?? 0;
     expect(order(devices.updateDevice)).toBeLessThan(order(devices.addDeviceTopic));

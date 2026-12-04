@@ -14,6 +14,11 @@
  *    rather than at each button because half the application's writes are not
  *    `useMutation`s, and each that was refreshed only the list it belonged to:
  *    the rest of the screen, and the Plant picker, waited for a page reload.
+ * 4. **Every write reports how it ended** (`setWriteFeedbackHandler`), so the
+ *    person who pressed Save sees a tick or the reason it was refused
+ *    (`state/saveFeedback`, `components/ui/SaveFeedback`). Nothing said either
+ *    before: a save that worked and one that silently did nothing looked the
+ *    same until the page was reloaded.
  */
 
 import { ApiError, toProblem } from "./problem";
@@ -31,6 +36,37 @@ export function setSessionLostHandler(fn: () => void): void {
 let onWrite: (path: string) => void = () => {};
 export function setWriteHandler(fn: (path: string) => void): void {
   onWrite = fn;
+}
+
+/** How one write ended, for the save notice. */
+export type WriteOutcome =
+  | { kind: "saved" }
+  | { kind: "failed"; message: string }
+  /**
+   * Nothing for the notice to say: cancelled, the session ended (the sign-in
+   * screen takes over), or a refusal the screen itself expects and explains
+   * (`RequestOptions.quietStatuses`).
+   */
+  | { kind: "quiet" };
+
+export type WriteFeedback =
+  | { id: number; phase: "start" }
+  | { id: number; phase: "end"; outcome: WriteOutcome };
+
+let onWriteFeedback: (event: WriteFeedback) => void = () => {};
+/** Told when every write starts and how it ends; `state/saveFeedback` listens. */
+export function setWriteFeedbackHandler(fn: (event: WriteFeedback) => void): void {
+  onWriteFeedback = fn;
+}
+
+let nextWriteId = 0;
+
+/** What a person is told when the request never got an answer. */
+export const UNREACHABLE_MESSAGE =
+  "Couldn't reach the server, so the change may not have been saved. Check the connection and try again.";
+
+function isAbort(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
 }
 
 /**
@@ -83,6 +119,14 @@ interface RequestOptions {
    * screen, itself included, which would POST again, for ever.
    */
   read?: boolean;
+  /**
+   * Refusals the calling screen expects as a step of its own flow and explains
+   * itself, so the save notice must not call them a failure — removing a
+   * Device that holds Readings is a 409 that asks for confirmation, not an
+   * error. ⚠ Only for a status the screen really handles; anything else left
+   * quiet is a refusal nobody is told about.
+   */
+  quietStatuses?: readonly number[];
 }
 
 let refreshInFlight: Promise<TokenPair | null> | null = null;
@@ -130,21 +174,33 @@ export async function request<T = unknown>(
   path: string,
   options: RequestOptions = {},
 ): Promise<T> {
-  let response = await send(path, options);
+  const write = isWrite(path, options);
+  const writeId = write ? ++nextWriteId : null;
+  const ended = (outcome: WriteOutcome): void => {
+    if (writeId !== null) onWriteFeedback({ id: writeId, phase: "end", outcome });
+  };
+  if (writeId !== null) onWriteFeedback({ id: writeId, phase: "start" });
 
-  if (response.status === 401 && !options.skipRefresh) {
-    const refreshed = await sharedRefresh();
-    if (refreshed === null) {
-      setTokens(null);
-      onSessionLost();
-    } else {
-      response = await send(path, options);
+  let response: Response;
+  try {
+    response = await send(path, options);
+
+    if (response.status === 401 && !options.skipRefresh) {
+      const refreshed = await sharedRefresh();
+      if (refreshed === null) {
+        setTokens(null);
+        onSessionLost();
+      } else {
+        response = await send(path, options);
+      }
     }
+  } catch (error) {
+    // No answer at all — offline, DNS, a dropped connection — or cancelled.
+    ended(isAbort(error) ? { kind: "quiet" } : { kind: "failed", message: UNREACHABLE_MESSAGE });
+    throw error;
   }
 
-  if (response.ok && isWrite(path, options)) onWrite(path);
-
-  if (response.status === 204) return undefined as T;
+  if (response.ok && write) onWrite(path);
 
   if (!response.ok) {
     let body: unknown = null;
@@ -157,8 +213,19 @@ export async function request<T = unknown>(
       setTokens(null);
       onSessionLost();
     }
-    throw new ApiError(toProblem(response.status, body, path));
+    const error = new ApiError(toProblem(response.status, body, path));
+    ended(
+      response.status === 401 || options.quietStatuses?.includes(response.status)
+        ? { kind: "quiet" }
+        : { kind: "failed", message: error.displayMessage },
+    );
+    throw error;
   }
+
+  // Accepted: the change is made whatever the body turns out to hold.
+  ended({ kind: "saved" });
+
+  if (response.status === 204) return undefined as T;
 
   return (await response.json()) as T;
 }
