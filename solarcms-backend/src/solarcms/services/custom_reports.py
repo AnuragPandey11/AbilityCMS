@@ -12,22 +12,40 @@ Values come from the 15-minute or 1-minute tier (`domain/custom_reports.plan`),
 re-bucketed to the chosen interval on the **first Plant's clock**. A bucket
 flagged for a rejected value is left out of every summary and counted in the
 notes (Guardrail 23); an interval nobody reported is empty, never zero.
+
+Plant start and stop are the exception: offered on each Plant's `PLANT_KPI`
+Device like any reading, but worked out per day from the Inverters' history by
+the Plant Status card's own rule (`domain/custom_reports.OPERATING_TAGS`).
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from solarcms.domain.custom_reports import LABELS, ReportTooLarge, changes, plan, summary_for
+from solarcms.domain.assumptions import PLANT_START_ABOVE_KW, PLANT_STOP_AT_OR_BELOW_KW
+from solarcms.domain.custom_reports import (
+    LABELS,
+    MAX_SOURCE_ROWS,
+    OPERATING_DEVICE_TYPE,
+    OPERATING_TAGS,
+    DayTransition,
+    ReportTooLarge,
+    changes,
+    operating_refusal,
+    place_transitions,
+    plan,
+    summary_for,
+)
 from solarcms.domain.periods import report_window
 from solarcms.domain.tiering import Tier
 from solarcms.schemas.reports import CustomReportDefinition
+from solarcms.services import operating
 from solarcms.services.report_tables import Column, PlantInfo, ReportTable, period_notes
 
 
@@ -75,10 +93,25 @@ async def catalog(session: AsyncSession, plant_ids: list[int]) -> dict[str, Any]
              ORDER BY x.device_id, t.code
         """), {"ids": device_ids})).all()
         for row in rows:
+            if row.code in OPERATING_TAGS:
+                continue  # offered below, worked out from history
             tags[row.device_id].append({
                 "code": row.code, "name": row.name, "unit": row.unit,
                 "category": row.category, "cumulative": row.is_cumulative,
             })
+        # Plant start and stop, on the Plant's own KPI Device. Never bound and
+        # never a formula, so the union above cannot find them; worked out per
+        # day in `build`. No unit: the cell is a time of day, not a number.
+        kpi_devices = [d.id for d in devices if d.type_code == OPERATING_DEVICE_TYPE]
+        if kpi_devices:
+            operating_tags = (await session.execute(text("""
+                SELECT code, name, category FROM tags WHERE code = ANY(:codes) ORDER BY code DESC
+            """), {"codes": list(OPERATING_TAGS)})).all()
+            for device_id in kpi_devices:
+                tags[device_id].extend(
+                    {"code": t.code, "name": t.name, "unit": None,
+                     "category": t.category, "cumulative": False}
+                    for t in operating_tags)
     return {
         "plants": [{"id": p.id, "code": p.code, "name": p.name, "timezone": p.timezone,
                     "client_code": p.client_code} for p in plants],
@@ -96,8 +129,10 @@ async def build(
     devices = {
         row.id: row for row in (await session.execute(text("""
             SELECT d.id, d.code, d.plant_id, p.code AS plant_code, p.name AS plant_name,
-                   p.timezone, p.client_id
+                   p.timezone, p.client_id, dt.code AS type_code
               FROM devices d JOIN plants p ON p.id = d.plant_id
+              JOIN device_models dm ON dm.id = d.device_model_id
+              JOIN device_types dt ON dt.id = dm.device_type_id
              WHERE d.id = ANY(:ids)
         """), {"ids": device_ids})).all()
     }
@@ -132,7 +167,19 @@ async def build(
     except ReportTooLarge as exc:
         raise ReportRefused(str(exc)) from exc
 
+    def is_operating(ref: Any) -> bool:
+        return (ref.tag_code in OPERATING_TAGS
+                and devices[ref.device_id].type_code == OPERATING_DEVICE_TYPE)
+
+    operating_refs = [ref for ref in definition.series if is_operating(ref)]
+    read_refs = [ref for ref in definition.series if not is_operating(ref)]
+    times = [window.start + report_plan.interval * i for i in range(report_plan.rows)]
+    transitions, operating_notes = await _operating_transitions(
+        session, operating_refs, devices, window.start, window.end, definition, now)
+
     view = f"{report_plan.tier}_v"
+    read_devices = sorted({ref.device_id for ref in read_refs})
+    read_tags = sorted({tags[ref.tag_code].id for ref in read_refs})
     rows = (await session.execute(text(f"""
         SELECT time_bucket(make_interval(mins => CAST(:interval AS integer)), a.bucket,
                            CAST(:zone AS text), CAST(:origin AS timestamptz)) AS interval_start,
@@ -149,9 +196,9 @@ async def build(
                    AND bucket >= :start AND bucket < :end) a
          GROUP BY 1, 2, 3
     """), {"interval": definition.interval_minutes, "zone": first.timezone,
-           "origin": window.start, "devices": device_ids,
-           "tags": [tags[c].id for c in tag_codes], "start": window.start,
-           "end": window.end})).all()
+           "origin": window.start, "devices": read_devices,
+           "tags": read_tags, "start": window.start,
+           "end": window.end})).all() if read_refs else []
 
     by_series: dict[tuple[int, int], dict[datetime, Any]] = defaultdict(dict)
     flagged = 0
@@ -160,7 +207,6 @@ async def build(
         by_series[(row.device_id, row.tag_id)][row.interval_start] = row
         flagged += int(row.flagged or 0)
 
-    times = [window.start + report_plan.interval * i for i in range(report_plan.rows)]
     # The Plant is named in a heading only when there is more than one to tell apart.
     several_plants = len({d.plant_id for d in devices.values()}) > 1
     columns = [Column("time", "Time", "datetime")]
@@ -170,8 +216,19 @@ async def build(
     for index, ref in enumerate(definition.series):
         device = devices[ref.device_id]
         tag = tags[ref.tag_code]
-        how = summary_for(tag.rollup_method, tag.is_cumulative, definition.aggregation)
         key = f"c{index}"
+        if is_operating(ref):
+            # The Plant is the subject, not its KPI panel: "SF_NORTH · Plant Start Time".
+            columns.append(Column(
+                key,
+                f"{device.plant_code} · {tag.name}" if several_plants else tag.name, "text"))
+            placed = place_transitions(
+                times, report_plan.interval,
+                transitions.get((device.plant_id, OPERATING_TAGS[ref.tag_code]), []), zone)
+            for row_index, shown in enumerate(placed):
+                table_rows[row_index][key] = shown
+            continue
+        how = summary_for(tag.rollup_method, tag.is_cumulative, definition.aggregation)
         columns.append(Column(
             key,
             f"{device.plant_code} · {device.code} · {tag.name}" if several_plants
@@ -203,10 +260,11 @@ async def build(
         source_tier=report_plan.tier, title_text=definition.name or "Custom report",
     )
     interval_text = _interval_text(definition.interval_minutes)
-    table.notes.insert(0, f"One row every {interval_text}, showing " + "; ".join(
+    table.notes.insert(0, f"One row every {interval_text}" + (", showing " + "; ".join(
         f"the {label} of {', '.join(sorted(set(names))[:4])}"
         f"{' and others' if len(set(names)) > 4 else ''}"
-        for label, names in summaries.items()) + ".")
+        for label, names in summaries.items()) if summaries else "") + ".")
+    table.notes.extend(operating_notes)
     if definition.aggregation == "change" and LABELS["change"] not in summaries:
         table.notes.append("“Change” applies to registers only; none of these readings is one, "
                            "so each keeps its own summary.")
@@ -219,6 +277,61 @@ async def build(
                            "a rejected value and were left out of the figures.")
     table.notes[:0] = period_notes(table, now, [("readings", Tier(report_plan.tier))])
     return table
+
+
+async def _operating_transitions(
+    session: AsyncSession, refs: list[Any], devices: dict[int, Any],
+    start: datetime, end: datetime, definition: CustomReportDefinition, now: datetime,
+) -> tuple[dict[tuple[int, str], list[DayTransition]], list[str]]:
+    """Each chosen Plant's starts and stops over the window, and the notes about them.
+
+    Keyed by (Plant, "start" | "stop"). Refused, with the reason, where the
+    interval is longer than a day or the minute-by-minute history needed is not
+    kept or too large to read.
+    """
+    if not refs:
+        return {}, []
+    refusal = operating_refusal(definition.interval_minutes)
+    if refusal:
+        raise ReportRefused(refusal)
+    if start < now - timedelta(days=365):
+        raise ReportRefused(
+            "Plant start and stop are worked out from minute-by-minute readings, which are "
+            "kept for a year; this period reaches further back.")
+    plants: dict[int, Any] = {}
+    for ref in refs:
+        plants.setdefault(devices[ref.device_id].plant_id, devices[ref.device_id])
+    out: dict[tuple[int, str], list[DayTransition]] = {}
+    notes: list[str] = []
+    for plant_id, plant in sorted(plants.items(), key=lambda item: item[1].plant_code):
+        inverters = await operating.plant_inverters(session, plant_id)
+        if not inverters:
+            notes.append(f"{plant.plant_code} has no Inverter bound to AC power, so it has "
+                         "no start or stop to show.")
+            continue
+        # The whole span is read a minute at a time, Inverter by Inverter.
+        minutes = (min(end, now) - start + timedelta(days=1)) / timedelta(minutes=1)
+        if minutes * len(inverters) > MAX_SOURCE_ROWS:
+            raise ReportRefused(
+                f"Plant start and stop for {plant.plant_code} are worked out minute by minute "
+                f"from its {len(inverters)} Inverters, and this period is too long to read "
+                "that way. Choose a shorter period, or leave them out.")
+        zone = ZoneInfo(plant.timezone)
+        last_moment = min(end, now) - timedelta(microseconds=1)
+        days = await operating.operating_days(
+            session, inverters, plant.timezone,
+            start.astimezone(zone).date(), last_moment.astimezone(zone).date(), now)
+        out[(plant_id, "start")] = [
+            DayTransition(d.start, d.start_observed) for d in days if d.start is not None]
+        out[(plant_id, "stop")] = [
+            DayTransition(d.stop, d.stop_observed) for d in days if d.stop is not None]
+    notes.append(
+        "Plant start and stop are each day's first rise of the Inverters' summed AC power "
+        f"above {PLANT_START_ABOVE_KW:g} kW, and its fall to {PLANT_STOP_AT_OR_BELOW_KW:g} kW "
+        "with no restart after it — the Plant Status card's rule, a proposed one. "
+        "“by …” marks one that fell in a silence: the time it was first heard. A day still "
+        "generating at its last reading has no stop.")
+    return out, notes
 
 
 def _float(value: Any) -> float | None:

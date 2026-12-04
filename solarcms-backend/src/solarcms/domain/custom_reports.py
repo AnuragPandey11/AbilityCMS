@@ -20,6 +20,16 @@ in each interval — energy per interval from a lifetime or daily counter — an
 applies to registers only; a non-register column keeps its own summary and the
 report says so.
 
+Two readings are not read from the aggregates at all: **Plant start and stop**
+(`OPERATING_TAGS`). They are offered on each Plant's `PLANT_KPI` Device, so a
+saved report names them as it names any other reading, but each value is the
+day's transition worked out from history by the Plant Status card's own rule
+(`services/operating.operating_days`) — never the scheduler's stored copy,
+which is minute-precise, keeps a 23:55 day and is only as good as the
+scheduler's uptime. `place_transitions` puts each day's time in the row whose
+interval holds it; it is one time a day, so an interval longer than a day is
+refused (`MAX_OPERATING_INTERVAL_MINUTES`).
+
 Pure (Guardrail 9).
 """
 
@@ -29,6 +39,8 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Literal
+from zoneinfo import ZoneInfo
 
 # A report has at most this many cells (rows by columns): beyond it a table is
 # not something a person reads, and an Excel file of it is not something a
@@ -133,3 +145,68 @@ LABELS = {
     "avg": "average", "min": "lowest reading", "max": "highest reading",
     "last": "last reading", "change": "change over each interval",
 }
+
+
+# ── Plant start and stop ─────────────────────────────────────────────────────
+
+Transition = Literal["start", "stop"]
+
+# The Plant KPI Device's two readings that are worked out from history rather
+# than read from the aggregates, and which transition each one is.
+OPERATING_TAGS: dict[str, Transition] = {
+    "PLANT_START_TIME": "start",
+    "PLANT_STOP_TIME": "stop",
+}
+OPERATING_DEVICE_TYPE = "PLANT_KPI"
+# A start and a stop happen once a day, so a row may span at most a day.
+MAX_OPERATING_INTERVAL_MINUTES = 24 * 60
+
+
+@dataclass(frozen=True, slots=True)
+class DayTransition:
+    """One day's start or stop, and whether it was seen happen.
+
+    Not observed when it fell inside a silence: the time is then only when it
+    was first heard, and reads "by 06:12:40" as on the Plant Status card.
+    """
+
+    at: datetime
+    observed: bool
+
+
+def operating_refusal(interval_minutes: int) -> str | None:
+    """Why Plant start and stop cannot be shown at this interval, or None."""
+    if interval_minutes > MAX_OPERATING_INTERVAL_MINUTES:
+        return ("Plant start and stop happen once a day, so they need an interval of a day "
+                "or less. Choose “1 day” or shorter, or leave them out.")
+    return None
+
+
+def clock_text(moment: DayTransition, zone: ZoneInfo) -> str:
+    """`06:12:40`, or `by 06:12:40` where it was not seen happen."""
+    shown = moment.at.astimezone(zone).strftime("%H:%M:%S")
+    return shown if moment.observed else f"by {shown}"
+
+
+def place_transitions(
+    times: Sequence[datetime], interval: timedelta,
+    moments: Sequence[DayTransition], zone: ZoneInfo,
+) -> list[str | None]:
+    """Each row's start (or stop) time, in the row whose interval holds it.
+
+    A row with none is empty — a day that did not start, a day still running
+    with no stop yet, a day nothing was heard — never a guessed time. Two in
+    one row (possible only where a day-long row is cut inside a day, at 10:00
+    say, so that two mornings fall in one row) are both shown, in order.
+    """
+    rows: list[str | None] = [None] * len(times)
+    if not times:
+        return rows
+    first, end = times[0], times[-1] + interval
+    for moment in sorted(moments, key=lambda m: m.at):
+        if not first <= moment.at < end:
+            continue
+        index = min(int((moment.at - first) // interval), len(times) - 1)
+        shown = clock_text(moment, zone)
+        rows[index] = shown if rows[index] is None else f"{rows[index]} · {shown}"
+    return rows
