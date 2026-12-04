@@ -211,6 +211,7 @@ export function LanedTrendChart({
   menuLabel = "Select readings",
   emptyHint = "Pick at least one reading from the list to draw it.",
   initialLayout,
+  distinguishBeyondPalette = false,
 }: {
   options: TrendLaneOption[];
   selected: ReadonlySet<string>;
@@ -230,7 +231,16 @@ export function LanedTrendChart({
    * "Overlaid" where they share one (real numbers, fully comparable).
    */
   initialLayout?: TrendLayout;
+  /**
+   * Past eight readings, draw lines dashed and then dotted (`dashFor`) so no
+   * two share a look. Off by default: on other screens a dashed line already
+   * means "expected" or "commanded", and a screen of many unlike readings
+   * (a weather station's) is told apart by its menu and units, not by dashes.
+   * For many readings of one kind — an Inverter's strings.
+   */
+  distinguishBeyondPalette?: boolean;
 }): JSX.Element {
+  const dashOf = (key: string): LineDash => (distinguishBeyondPalette ? dashFor(options, key) : "solid");
   const [tableView, setTableView] = useState(false);
   // `null` is "not chosen yet": the chart picks from what is ticked.
   const [mode, setMode] = useState<TrendLayout | null>(initialLayout ?? null);
@@ -408,7 +418,7 @@ export function LanedTrendChart({
           connectNulls: false,
           smooth: 0.18,
           sampling: "lttb",
-          lineStyle: { width: 2, color, type: dashFor(options, key) },
+          lineStyle: { width: 2, color, type: dashOf(key) },
           itemStyle: { color },
           // Fills only where a reading is alone in its plot: overlaid fills
           // hide whichever line is behind them.
@@ -646,7 +656,7 @@ export function LanedTrendChart({
     label: entry.label,
     description: entry.description ?? (displayUnit(entry.unit) ? `Drawn in ${displayUnit(entry.unit)}` : undefined),
     disabledReason: entry.unavailableReason ?? null,
-    swatch: <Swatch kind={entry.kind} color={colourOf(options, entry.key)} dash={dashFor(options, entry.key)} />,
+    swatch: <Swatch kind={entry.kind} color={colourOf(options, entry.key)} dash={dashOf(entry.key)} />,
   }));
 
   // ── The table twin — built only while it is open, and indexed once rather
@@ -718,7 +728,7 @@ export function LanedTrendChart({
         <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs">
           {drawn.map((entry) => (
             <span key={entry.key} className="flex items-center gap-1.5 font-medium text-ink">
-              <Swatch kind={entry.kind} color={colourOf(options, entry.key)} dash={dashFor(options, entry.key)} />
+              <Swatch kind={entry.kind} color={colourOf(options, entry.key)} dash={dashOf(entry.key)} />
               {entry.label}
               {displayUnit(entry.unit) ? (
                 <span className="font-normal text-ink-muted">({displayUnit(entry.unit)})</span>

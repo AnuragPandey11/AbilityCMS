@@ -19,8 +19,8 @@
  *
  * ── Twenty-four lines ───────────────────────────────────────────────────────
  * The palette has eight validated colours; past eight strings the lines go
- * dashed, then dotted (`trendLanes.dashFor`), and the tooltip lists every
- * string by name. One point budget is spent across every ticked string, so
+ * dashed, then dotted (`trendLanes.dashFor`, switched on here alone by
+ * `distinguishBeyondPalette`), and the tooltip lists every string by name. One point budget is spent across every ticked string, so
  * with more than about twelve ticked "Today" is read at 15-minute buckets —
  * the tier badge says so, and unticking strings sharpens it.
  */
@@ -143,6 +143,7 @@ export function StringTrends({
           isLoading={trends.isLoading || range === null || device === null || tagsQuery.isLoading}
           menuLabel="Select strings"
           emptyHint="Pick at least one string from the list to draw it."
+          distinguishBeyondPalette
         />
       )}
     </Panel>

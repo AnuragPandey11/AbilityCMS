@@ -231,7 +231,8 @@ export type LineDash = "solid" | "dashed" | "dotted";
  * A reading's line style: solid for the first eight analog readings in the
  * option list, dashed for the next eight, dotted for the eight after — so a
  * chart with more readings than palette slots (an Inverter's 24 strings) never
- * draws two lines that look the same. A screen that gave its own slot keeps a
+ * draws two lines that look the same, where a screen asks for it
+ * (`LanedTrendChart`'s `distinguishBeyondPalette`). A screen that gave its own slot keeps a
  * solid line: it has chosen its colours already. On the option list, like the
  * colour, so ticking one string never restyles another.
  */
