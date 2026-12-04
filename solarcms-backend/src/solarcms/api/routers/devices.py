@@ -1038,6 +1038,11 @@ async def replace_bindings(
     # corrected scale takes effect on the next message rather than in five minutes.
     # Every topic: an Inverter's string topic decodes against these bindings too.
     cleared = await invalidate_device(session, device_id)
+    # Every key bound now is no longer unmapped. Without this the Tag Mapping
+    # list kept naming them "being discarded" for up to a day after the save,
+    # and pressing Bind all / Save again changed nothing — as the one-binding
+    # routes already do.
+    await live.remove_unmapped_keys(device_id, [b.source_key for b in body.bindings])
     # The dashboard's slots resolve against bindings.
     snapshots.device_edited(session, device_id)
     return {"device_id": device_id, "bindings": len(body.bindings),
