@@ -47,7 +47,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -61,6 +61,7 @@ from solarcms.domain.assumptions import (
     PR_MIN_IRRADIATION_WH_PER_M2,
     PR_PERIOD_CEILING,
     PR_SPLIT_MAX_MINUTES,
+    PR_VARIANT_TILTED,
 )
 from solarcms.domain.counters import CounterIntegral, CounterStep, PlantEnergy
 from solarcms.domain.formulas import FormulaResult, performance_ratio
@@ -544,7 +545,12 @@ def plant_pr(
             irradiation.undefined_reason or "no irradiation in period"))
     periods = plant_periods(energy, irradiation, dc_capacity_kwp, device_id=device_id)
     basis = summarise(periods)
-    return PlantPr(matched_performance_ratio(basis, dc_capacity_kwp), basis, periods)
+    result = matched_performance_ratio(basis, dc_capacity_kwp)
+    if irradiation.from_tilted:
+        # No horizontal sensor: the sunlight is the tilted one's, and the
+        # figure must say which plane it divides by.
+        result = replace(result, variant=PR_VARIANT_TILTED)
+    return PlantPr(result, basis, periods)
 
 
 def pr_basis_note(subject: str, basis: PrBasis, zone: ZoneInfo) -> str | None:

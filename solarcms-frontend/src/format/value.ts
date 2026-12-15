@@ -349,8 +349,8 @@ export function variantWords(
 ): string | null {
   if (!variant) return null;
   switch (variant) {
-    // PR divides by the horizontal sensor (`PLANT_IRRADIATION_SOURCE`); the
-    // plane-of-array wording is kept for the day it divides by GTI instead.
+    // PR divides by the horizontal sensor (`PLANT_IRRADIATION_SOURCE`), or by
+    // the tilted one where a Plant has no horizontal sensor (`PR_VARIANT_TILTED`).
     case "ghi_uncorrected":
       return "horizontal irradiance (GHI), not temperature-corrected";
     case "poa_uncorrected":

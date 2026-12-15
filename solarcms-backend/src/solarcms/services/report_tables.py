@@ -577,8 +577,10 @@ async def _compose(
             pairs=[PLANT_IRRADIATION_SOURCE, ("WMS", "GTI_CUMULATIVE")],
             start=window.start, end=window.end, plant_ids=[plant.id],
         )).get(plant.id, [])
+        # Printed under the name GHI, so never the tilted stand-in.
         live = (await read_live_irradiance(
             session, tier=day_tier, start=window.start, end=window.end, plant_ids=[plant.id],
+            tilted_fallback=False,
         )).get(plant.id, [])
         return build_weather(plant, window, series, stats, live=live,
                              counter_tier=day_tier, stats_tier=stats_tier), [

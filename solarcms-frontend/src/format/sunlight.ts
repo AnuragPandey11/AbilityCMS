@@ -37,11 +37,23 @@ export function sunlightNote(irradiation: Irradiation | null | undefined): Sunli
   const live = irradiation.stations
     .filter((s) => s.excluded_reason === null && s.source === "live_ghi")
     .map((s) => s.device_code);
+  const tilted = irradiation.stations
+    .filter((s) => s.excluded_reason === null && s.source === "live_gti")
+    .map((s) => s.device_code);
   const left = irradiation.stations.filter((s) => s.excluded_reason !== null);
   const spread = irradiation.spread ?? null;
 
   const short: string[] = [];
   const full: string[] = [];
+  if (tilted.length > 0) {
+    short.push("sunlight from live GTI (no GHI sensor)");
+    full.push(
+      `No weather station here read horizontal sunlight (GHI), so PR divides by the tilted ` +
+        `sensor (GTI) of ${list(tilted)}, added up over the period. That is a plane-of-array ` +
+        "PR: it reads lower than a GHI one and is not comparable with a Plant measured on " +
+        "GHI (proposed).",
+    );
+  }
   if (live.length > 0) {
     short.push("sunlight from live GHI");
     full.push(
@@ -169,6 +181,7 @@ export function combineNotes(...notes: (SunlightNote | null)[]): SunlightNote | 
 export function stationSourceWords(station: IrradiationStation): string {
   if (station.excluded_reason !== null) return "left out — not measuring";
   if (station.source === "live_ghi") return "live GHI, added up (its daily total read nothing)";
+  if (station.source === "live_gti") return "live GTI, added up (no GHI reading at this Plant)";
   if (station.source === "register") return "its own daily total";
   return "nothing to read";
 }

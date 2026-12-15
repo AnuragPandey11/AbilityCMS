@@ -300,6 +300,8 @@ def irradiation_payload(irradiation: PlantIrradiation) -> dict[str, Any]:
         "station_count": len(irradiation.used),
         "undefined_reason": irradiation.undefined_reason,
         "from_live_ghi": irradiation.from_live,
+        # No horizontal sensor: the stations' live GTI, and PR is plane-of-array.
+        "from_live_gti": irradiation.from_tilted,
         "spread": irradiation.spread,
         "stations": [
             {

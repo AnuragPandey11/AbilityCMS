@@ -350,3 +350,49 @@ class TestByLabel:
         whole = summarise(periods)
         assert whole.energy_kwh == pytest.approx(
             sum(basis.energy_kwh for basis in by_hour.values()), rel=1e-6)
+
+
+class TestATiltedSensorWhereThereIsNoHorizontalOne:
+    """AURO_TEXTIELS1/2, 15 Dec 2026: `GHI` and `AGHI` 0 all day, `GTI` real."""
+
+    def _dark(self, code: str = "WMS", device_id: int = 20) -> LiveIrradiance:
+        return _live(ALL_DAY, code, device_id, scale=0.0)
+
+    def test_gti_gives_the_plant_a_pr_and_names_its_plane(self) -> None:
+        from solarcms.domain.assumptions import PR_VARIANT_TILTED
+        from solarcms.domain.irradiation import live_for_pr
+
+        live = live_for_pr([self._dark()], [_live(ALL_DAY)])
+        assert all(reading.tilted for reading in live)
+        sun = plant_irradiation([], live)
+        assert sun.from_tilted and not sun.from_live
+        assert [s.source for s in sun.used] == ["live_gti"]
+        result = _pr([_meter(0.8, ALL_DAY)], live=live).result
+        assert result.value == pytest.approx(0.8, abs=0.01)
+        assert result.variant == PR_VARIANT_TILTED
+
+    def test_a_plant_with_any_horizontal_reading_keeps_it(self) -> None:
+        from solarcms.domain.assumptions import PR_VARIANT
+        from solarcms.domain.irradiation import live_for_pr
+
+        ghi = _live(ALL_DAY, scale=0.8)
+        live = live_for_pr([ghi], [_live(ALL_DAY)])
+        assert live == [ghi]
+        sun = plant_irradiation([], live)
+        assert not sun.from_tilted
+        result = _pr([_meter(0.8, ALL_DAY)], live=live).result
+        assert result.variant == PR_VARIANT
+
+    def test_no_sunlight_on_either_sensor_is_still_none(self) -> None:
+        from solarcms.domain.irradiation import live_for_pr
+
+        dark = self._dark()
+        assert live_for_pr([dark], [self._dark()]) == [dark]
+
+    def test_a_working_ghi_register_is_never_averaged_with_gti(self) -> None:
+        from dataclasses import replace
+
+        tilted = replace(_live(ALL_DAY), tilted=True)
+        sun = plant_irradiation([_register(ALL_DAY)], [tilted])
+        assert not sun.from_tilted
+        assert [s.source for s in sun.used] == ["register"]
