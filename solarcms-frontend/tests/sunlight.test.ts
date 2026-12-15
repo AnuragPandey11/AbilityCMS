@@ -225,3 +225,29 @@ describe("what PR stands on", () => {
     expect(parsed.success).toBe(true);
   });
 });
+
+describe("a Plant with only a tilted sensor", () => {
+  it("says PR's sunlight is GTI", () => {
+    const note = sunlightNote({
+      value: 3.1,
+      station_count: 1,
+      undefined_reason: null,
+      from_live_ghi: false,
+      from_live_gti: true,
+      spread: null,
+      stations: [
+        {
+          device_id: 1,
+          device_code: "WMS_EAST",
+          source: "live_gti",
+          kwh_m2: 3.1,
+          register_kwh_m2: 0,
+          live_kwh_m2: 3.1,
+          excluded_reason: null,
+        },
+      ],
+    });
+    expect(note?.text).toBe("Sunlight from live GTI (no GHI sensor)");
+    expect(note?.title).toContain("plane-of-array");
+  });
+});

@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from solarcms.domain.assumptions import (
     PLANT_IRRADIANCE_LIVE_SOURCE,
+    PLANT_IRRADIANCE_TILTED_SOURCE,
     QUALITY_GOOD,
 )
 from solarcms.domain.counters import (
@@ -35,6 +36,7 @@ from solarcms.domain.irradiation import (
     IrradianceBucket,
     LiveIrradiance,
     integrate_irradiance,
+    live_for_pr,
     live_hold,
 )
 from solarcms.domain.tiering import TIERS, Tier
@@ -147,8 +149,14 @@ async def read_live_irradiance(
     end: datetime | None = None,
     plant_ids: Sequence[int] | None = None,
     client_id: int | None = None,
+    tilted_fallback: bool = True,
 ) -> dict[int, list[LiveIrradiance]]:
     """Per Plant, each weather station's live GHI over the window, integrated.
+
+    Where no station of a Plant read any GHI while a tilted sensor read the
+    sun, that Plant's live GTI is returned instead, marked `tilted`
+    (`irradiation.live_for_pr`) — unless `tilted_fallback` is off, for a caller
+    that prints the figure under the name GHI.
 
     The stand-in for a station whose daily register is missing or stuck
     (`domain/irradiation`). Read no coarser than hourly, whatever `tier` says:
@@ -166,10 +174,12 @@ async def read_live_irradiance(
     elif tier == Tier.READINGS:
         tier = Tier.AGG_1M
     type_code, tag_code = PLANT_IRRADIANCE_LIVE_SOURCE
+    tilted_code = PLANT_IRRADIANCE_TILTED_SOURCE[1]
     # The ids first, as `read_counter_series` does (`services/scope.py`, §4.9).
     devices = await scope.device_ids(
         session, plant_ids=plant_ids, client_id=client_id, type_codes=[type_code])
-    tags = await scope.tag_ids(session, [tag_code])
+    tags = await scope.tag_ids(
+        session, [tag_code, tilted_code] if tilted_fallback else [tag_code])
     if not devices or not tags:
         return {}
     scope_sql = ["a.device_id = ANY(:device_ids)", "a.tag_id = ANY(:tag_ids)",
@@ -185,7 +195,7 @@ async def read_live_irradiance(
     # How far apart the station's readings are stored by design: the slower of
     # how often it sends and how often its GHI is kept (`tags.min_interval_s`).
     rows = (await session.execute(text(f"""
-        SELECT d.plant_id, d.id AS device_id, d.code AS device_code,
+        SELECT d.plant_id, d.id AS device_id, d.code AS device_code, t.code AS tag_code,
                GREATEST(coalesce(d.expected_interval_s, 0), coalesce(t.min_interval_s, 0))
                    AS spacing_s,
                a.bucket, a.avg_value, a.worst_quality
@@ -195,15 +205,15 @@ async def read_live_irradiance(
          WHERE {" AND ".join(scope_sql)}
            AND a.bucket >= :start
            AND (CAST(:end AS timestamptz) IS NULL OR a.bucket < CAST(:end AS timestamptz))
-         ORDER BY d.id, a.bucket
+         ORDER BY d.id, t.code, a.bucket
     """), params)).all()
 
     width = next(spec.resolution for spec in TIERS if spec.tier == tier)
     now = datetime.now(UTC)
-    grouped: dict[tuple[int, int], tuple[str, float, list[IrradianceBucket]]] = {}
+    grouped: dict[tuple[int, int, str], tuple[str, float, list[IrradianceBucket]]] = {}
     for row in rows:
         _code, _spacing, buckets = grouped.setdefault(
-            (row.plant_id, row.device_id),
+            (row.plant_id, row.device_id, row.tag_code),
             (row.device_code, float(row.spacing_s or 0), []))
         buckets.append(IrradianceBucket(
             row.bucket,
@@ -212,14 +222,21 @@ async def read_live_irradiance(
             good=(row.worst_quality or QUALITY_GOOD) == QUALITY_GOOD,
         ))
 
-    result: dict[int, list[LiveIrradiance]] = {}
-    for (plant_id, device_id), (device_code, spacing_s, buckets) in grouped.items():
+    horizontal: dict[int, list[LiveIrradiance]] = {}
+    tilted: dict[int, list[LiveIrradiance]] = {}
+    for (plant_id, device_id, code), (device_code, spacing_s, buckets) in grouped.items():
         # Each reading held to the next across the station's own spacing
         # (`irradiation.live_hold`), as the operating status holds a Device's.
         hold = live_hold([bucket.start for bucket in buckets], width, spacing_s)
-        result.setdefault(plant_id, []).append(LiveIrradiance(
+        side = tilted if code == tilted_code else horizontal
+        side.setdefault(plant_id, []).append(LiveIrradiance(
             device_id=device_id, device_code=device_code,
             integral=integrate_irradiance(buckets, width, now, hold)))
+    result: dict[int, list[LiveIrradiance]] = {}
+    for plant_id in {*horizontal, *tilted}:
+        chosen = live_for_pr(horizontal.get(plant_id, []), tilted.get(plant_id, []))
+        if chosen:
+            result[plant_id] = chosen
     return result
 
 def split_by_pair(

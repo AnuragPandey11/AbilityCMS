@@ -42,6 +42,7 @@ from solarcms.domain.assumptions import (
     IRRADIATION_JUDGED_KWH_PER_M2,
     IRRADIATION_STATION_SPREAD,
     MAX_IRRADIATION_KWH_PER_M2_PER_HOUR,
+    PR_MIN_IRRADIATION_WH_PER_M2,
 )
 from solarcms.domain.counters import (
     CounterIntegral,
@@ -53,7 +54,7 @@ from solarcms.domain.counters import (
 )
 from solarcms.domain.slots import WithheldReading
 
-IrradiationSource = Literal["register", "live_ghi"]
+IrradiationSource = Literal["register", "live_ghi", "live_gti"]
 
 # The daily totals of the live sun Tags (`GHI_CUMULATIVE`, `GTI_CUMULATIVE`).
 _DAILY_TOTALS: tuple[str, ...] = tuple(f"{tag}_CUMULATIVE" for tag in IRRADIANCE_SUN_TAGS)
@@ -78,6 +79,32 @@ class LiveIrradiance:
     device_id: int
     device_code: str
     integral: CounterIntegral
+    # True when it is the tilted sensor (GTI) standing in for a Plant with no
+    # horizontal one (`live_for_pr`).
+    tilted: bool = False
+
+
+def live_for_pr(
+    horizontal: Sequence[LiveIrradiance], tilted: Sequence[LiveIrradiance],
+) -> list[LiveIrradiance]:
+    """One Plant's live sunlight for PR: its stations' GHI, or — where no
+    station's GHI read the sun at all while a tilted sensor did — their GTI.
+
+    All of one or all of the other, never a mean across the two planes. The
+    tilted sensor answers only when the brightest GHI is next to nothing beside
+    the brightest GTI (`IRRADIANCE_DEAD_SHARE`) and the GTI is sunlight at all
+    (`PR_MIN_IRRADIATION_WH_PER_M2`): at dawn a working GHI sensor reads about
+    what the GTI does, so a Plant with one never changes plane for a minute.
+    """
+    brightest_ghi = max((reading.integral.total for reading in horizontal), default=0.0)
+    brightest_gti = max((reading.integral.total for reading in tilted), default=0.0)
+    if (brightest_gti * 1000.0 >= PR_MIN_IRRADIATION_WH_PER_M2
+            and brightest_ghi < IRRADIANCE_DEAD_SHARE * brightest_gti):
+        return [
+            LiveIrradiance(r.device_id, r.device_code, r.integral, tilted=True)
+            for r in tilted
+        ]
+    return list(horizontal)
 
 
 def live_hold(
@@ -169,6 +196,7 @@ def _dark_beside(total: float, brightest: float | None) -> bool:
 
 def choose_source(
     register: float | None, live: float | None,
+    live_source: IrradiationSource = "live_ghi",
 ) -> tuple[float | None, IrradiationSource | None]:
     """One station's sunlight over a span, and which of its readings gave it.
 
@@ -179,7 +207,7 @@ def choose_source(
     if register is not None and not _dark_beside(register, live):
         return register, "register"
     if live is not None:
-        return live, "live_ghi"
+        return live, live_source
     return None, None
 
 
@@ -222,6 +250,12 @@ class PlantIrradiation:
     def from_live(self) -> bool:
         """True when any station used gave its live GHI rather than its register."""
         return any(station.source == "live_ghi" for station in self.used)
+
+    @property
+    def from_tilted(self) -> bool:
+        """True when the sunlight is the stations' live GTI: the Plant has no
+        horizontal sensor, and its PR is plane-of-array (`live_for_pr`)."""
+        return any(station.source == "live_gti" for station in self.used)
 
 
 def _judge(
@@ -269,11 +303,22 @@ def plant_irradiation(
                 item.samples, max_rate_per_hour=MAX_IRRADIATION_KWH_PER_M2_PER_HOUR,
                 resets_expected=True)
             codes[item.device_id] = item.device_code
+    # A tilted stand-in is for a Plant with no horizontal sunlight at all. Where
+    # a station's own GHI register read the sun, that is the Plant's sunlight and
+    # the GTI is not averaged into it — two planes make no mean.
+    brightest_tilted = max(
+        (reading.integral.total for reading in live if reading.tilted), default=0.0)
+    if any(integral.total > 0 and not _dark_beside(integral.total, brightest_tilted)
+           for integral in integrals.values()):
+        live = [reading for reading in live if not reading.tilted]
     lives: dict[int, CounterIntegral] = {}
+    tilted: set[int] = set()
     for reading in live:
         if reading.integral.samples:
             lives[reading.device_id] = reading.integral
             codes.setdefault(reading.device_id, reading.device_code)
+            if reading.tilted:
+                tilted.add(reading.device_id)
     if not codes:
         return PlantIrradiation(None, (), "no weather station reported in the period")
 
@@ -281,7 +326,8 @@ def plant_irradiation(
     chosen = [
         (device_id, *choose_source(
             integrals[device_id].total if device_id in integrals else None,
-            lives[device_id].total if device_id in lives else None))
+            lives[device_id].total if device_id in lives else None,
+            "live_gti" if device_id in tilted else "live_ghi"))
         for device_id in order
     ]
     mean, excluded, spread = _judge(
@@ -341,6 +387,13 @@ def irradiation_notes(irradiation: PlantIrradiation, plant_code: str | None = No
             "GHI, because its own daily total read next to nothing while the live sensor "
             "saw the sun. That integration is this platform's arithmetic, not a figure the "
             "station reported (⚠ PROPOSED).")
+    tilted = [s.device_code for s in irradiation.used if s.source == "live_gti"]
+    if tilted:
+        notes.append(
+            f"{who}no weather station read horizontal sunlight (GHI), so irradiation is "
+            f"integrated from the live tilted sensor (GTI) of {', '.join(tilted)}. PR over "
+            "it is plane-of-array and reads lower than a GHI one; it is not comparable "
+            "with a Plant measured on GHI (⚠ PROPOSED).")
     notes.extend(
         f"{who}{s.device_code} is left out of the irradiation: it {s.excluded_reason}."
         for s in irradiation.stations if s.excluded_reason is not None)

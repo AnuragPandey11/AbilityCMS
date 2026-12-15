@@ -341,7 +341,7 @@ export const IrradiationStationSchema = z.object({
   device_code: z.string(),
   /** Its own daily register, or its live GHI integrated over the period where
    *  the register read next to nothing while the live sensor saw the sun. */
-  source: z.enum(["register", "live_ghi"]).nullable().catch(null),
+  source: z.enum(["register", "live_ghi", "live_gti"]).nullable().catch(null),
   kwh_m2: nullableNumeric(),
   register_kwh_m2: nullableNumeric(),
   live_kwh_m2: nullableNumeric(),
@@ -362,6 +362,9 @@ export const IrradiationSchema = z.object({
   station_count: z.number(),
   undefined_reason: z.string().nullable(),
   from_live_ghi: z.boolean().optional().default(false),
+  /** No station read horizontal sunlight, so PR divides by the tilted sensor's
+   *  live GTI added up: plane-of-array, and lower than a GHI one. */
+  from_live_gti: z.boolean().optional().default(false),
   spread: nullableNumeric().optional(),
   stations: z.array(IrradiationStationSchema).optional().default([]),
 });

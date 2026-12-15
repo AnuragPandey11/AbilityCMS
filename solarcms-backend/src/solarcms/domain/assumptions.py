@@ -626,6 +626,15 @@ PLANT_IRRADIATION_SOURCE: Final[tuple[str, str]] = ("WMS", "GHI_CUMULATIVE")
 # the *same* sensor, or the PR variant (`PR_VARIANT`) would name the wrong one
 # (`test_assumptions_integrity` holds the two together).
 PLANT_IRRADIANCE_LIVE_SOURCE: Final[tuple[str, str]] = ("WMS", "GHI")
+# Where a Plant has no horizontal sensor at all — ⚠ PROPOSED (15 Dec 2026, the
+# user's decision). AURO_TEXTIELS1_100KW and AURO_TEXTIELS2_125KW carry only a
+# tilted sensor: `GHI` and `AGHI` read 0 all day while `GTI` peaks at 360 to
+# 660 W/m², so neither Plant had a PR. The live GTI, integrated, stands in for
+# the whole Plant then, and that PR is a different claim — plane-of-array, which
+# reads lower than a GHI one — so it carries `PR_VARIANT_TILTED` and every
+# screen says so. Never mixed with GHI: a Plant with any horizontal reading
+# keeps it (`domain/irradiation.live_for_pr`).
+PLANT_IRRADIANCE_TILTED_SOURCE: Final[tuple[str, str]] = ("WMS", "GTI")
 # The live irradiance Tags that should all read sun when any one does. GHI,
 # GTI and plane-of-array each include the diffuse sky, so in daylight none is
 # near zero. Direct and diffuse are left out: an overcast sky has no direct
@@ -1205,6 +1214,8 @@ DEFAULT_GRID_EMISSION_FACTOR_KG_PER_KWH: Final = 0.82  # CEA all-India average, 
 PR_DISPLAY_CAP: Final = 1.0
 
 PR_VARIANT: Final = "ghi_uncorrected"  # not temperature-corrected
+# PR over `PLANT_IRRADIANCE_TILTED_SOURCE`, for a Plant with no horizontal sensor.
+PR_VARIANT_TILTED: Final = "poa_uncorrected"
 CUF_VARIANT: Final = "ac_capacity_calendar_hours"  # no exclusions
 # ⚠ The name says more than the figure does. Availability is the share of time
 # the Plant's registered Devices were reporting (`services/kpis.plant_availability`
