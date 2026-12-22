@@ -30,17 +30,25 @@ scheduler's uptime. `place_transitions` puts each day's time in the row whose
 interval holds it; it is one time a day, so an interval longer than a day is
 refused (`MAX_OPERATING_INTERVAL_MINUTES`).
 
+**A meter's energy today** is worked out too, where the meter does not send it
+(`TODAY_FROM_LIFETIME`): from its lifetime register's advance since the
+Plant's midnight, the dashboard's own `counter_today` rule
+(`since_midnight`).
+
 Pure (Guardrail 9).
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
+
+from solarcms.domain.counters import CounterBucket, integrate_counter, samples_from_buckets
+from solarcms.domain.slots import METER_TYPES
 
 # A report has at most this many cells (rows by columns): beyond it a table is
 # not something a person reads, and an Excel file of it is not something a
@@ -210,3 +218,133 @@ def place_transitions(
         shown = clock_text(moment, zone)
         rows[index] = shown if rows[index] is None else f"{rows[index]} · {shown}"
     return rows
+
+
+# ── A meter's energy today, from its lifetime register ───────────────────────
+
+# A meter's register of today's energy, and the lifetime register it is worked
+# out from where the meter sends none of its own. The client's MFMs send only
+# `EXP`/`IMP` — lifetime totals (BROKER_OBSERVATIONS §8) — so until this, no
+# custom report could show an MFM's generation today (the client's request,
+# 22 Dec 2026). The rule is the dashboard's `counter_today`
+# (`dashboard_spec._meter_today`, "Energy Exported" / "Energy Imported"): a
+# register the meter sends is read as sent, and only where it sends none is the
+# lifetime register's advance since the Plant's midnight worked out. ⚠ PROPOSED
+# (OPEN-14), like the precedence it follows.
+TODAY_FROM_LIFETIME: dict[str, str] = {
+    "ENERGY_EXPORT_TODAY": "ENERGY_EXPORT_TOTAL",
+    "ENERGY_IMPORT_TODAY": "ENERGY_IMPORT_TOTAL",
+}
+
+# A sample is stamped at its bucket's end, which belongs to that bucket.
+_INSTANT = timedelta(microseconds=1)
+
+
+def today_source(type_code: str, tag_code: str, bound: Collection[str]) -> str | None:
+    """The lifetime register a meter's today's reading is worked out from.
+
+    None where it is read as sent instead: the Device is not a meter, the
+    reading is not a today's register, the meter sends that register itself (a
+    published value beats a computed one), or it has no lifetime register to
+    work it out from. `bound` is the Tags the Device has an enabled binding to.
+    """
+    lifetime = TODAY_FROM_LIFETIME.get(tag_code)
+    if lifetime is None or type_code not in METER_TYPES:
+        return None
+    if tag_code in bound or lifetime not in bound:
+        return None
+    return lifetime
+
+
+@dataclass(frozen=True, slots=True)
+class _Point:
+    """One counted step of a lifetime register, as a today's register reads it."""
+
+    since: datetime | None
+    opened: float   # the day's total before the step
+    value: float    # ...and after it
+
+
+@dataclass(frozen=True, slots=True)
+class SinceMidnight:
+    """A today's register worked out from a lifetime one, row by row."""
+
+    # Each row's value under every summary a column can take (`Summary`).
+    values: dict[Summary, list[float | None]]
+    # Steps refused as a backwards step or a jump no Plant could make.
+    refused: int
+
+
+def since_midnight(
+    buckets: Sequence[CounterBucket], times: Sequence[datetime], interval: timedelta, *,
+    width: timedelta, zone: ZoneInfo, now: datetime, max_rate_per_hour: float | None,
+) -> SinceMidnight:
+    """How far a lifetime register had advanced since its Plant's midnight, per row.
+
+    What the meter's own daily register would have read, worked out as the
+    dashboard's `counter_today` works it out for today: each Plant-local day is
+    read on its own, from its first bucket's lowest reading
+    (`samples_from_buckets`), and integrated by `integrate_counter` — so a
+    backwards step or an impossible jump is refused and counted, never a
+    figure. A day's total is therefore its latest reading less its first after
+    midnight, whichever tier it is read from; energy while the register went
+    unread across a midnight is in neither day, as on the dashboard.
+
+    A step is placed in the row holding the aggregate bucket it ends in, as the
+    aggregate query places a reading that was read (samples are stamped at
+    their bucket's end; `width` is the bucket's). Under each summary a row has:
+    `last` the day's total at its last reading, `max`/`min` the highest total
+    and the lowest before a step, `avg` the mean of its totals, and `change`
+    the energy counted in it. A row with no step is undefined, never 0.0, and —
+    as in `changes` — so is the change of a row whose first step began in a
+    silence before it: a gap's energy is not lumped into the row after it.
+    """
+    days: dict[date, list[CounterBucket]] = {}
+    for bucket in sorted(buckets, key=lambda b: b.start):
+        days.setdefault(bucket.start.astimezone(zone).date(), []).append(bucket)
+
+    rows: list[list[_Point]] = [[] for _ in times]
+    refused = 0
+    for day_buckets in days.values():
+        integral = integrate_counter(
+            samples_from_buckets(day_buckets, width, now), max_rate_per_hour=max_rate_per_hour)
+        refused += len(integral.anomalies)
+        total = 0.0
+        for step in integral.steps:
+            opened, total = total, total + step.amount
+            index = _row_of(step.at, times, interval, width)
+            if index is not None:
+                rows[index].append(_Point(step.since, opened, total))
+
+    values: dict[Summary, list[float | None]] = {
+        how: [] for how in ("last", "max", "min", "avg", "change")}
+    for index, points in enumerate(rows):
+        if not points:
+            for column in values.values():
+                column.append(None)
+            continue
+        values["last"].append(points[-1].value)
+        values["max"].append(max(point.value for point in points))
+        values["min"].append(min(point.opened for point in points))
+        values["avg"].append(sum(point.value for point in points) / len(points))
+        first = points[0].since
+        after_a_gap = (first is not None and first < times[index]
+                       and (index == 0 or not rows[index - 1]))
+        values["change"].append(
+            None if after_a_gap else sum(point.value - point.opened for point in points))
+    return SinceMidnight(values, refused)
+
+
+def _row_of(
+    at: datetime, times: Sequence[datetime], interval: timedelta, width: timedelta,
+) -> int | None:
+    """The row holding the bucket a sample stamped `at` ends — None outside them all."""
+    if not times:
+        return None
+    seconds = width.total_seconds()
+    epoch = (at - _INSTANT).timestamp()
+    bucket = datetime.fromtimestamp(epoch - epoch % seconds, tz=UTC)
+    if bucket < times[0]:
+        return None
+    index = (bucket - times[0]) // interval
+    return index if index < len(times) else None

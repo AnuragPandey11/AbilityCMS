@@ -7,6 +7,12 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from solarcms.domain import custom_reports as c
+from solarcms.domain.counters import (
+    CounterBucket,
+    DeviceSeries,
+    device_advances,
+    samples_from_buckets,
+)
 
 NOW = datetime(2026, 10, 8, 12, tzinfo=UTC)
 DAY = timedelta(days=1)
@@ -130,3 +136,130 @@ class TestPlantStartAndStop:
         assert c.operating_refusal(15) is None
         refusal = c.operating_refusal(2 * 24 * 60)
         assert refusal is not None and "a day or less" in refusal
+
+
+class TestTodaySource:
+    """Which meter readings are worked out rather than read as sent."""
+
+    def test_a_meter_that_sends_only_its_lifetime_register_has_it_worked_out(self) -> None:
+        bound = {"ENERGY_EXPORT_TOTAL", "ENERGY_IMPORT_TOTAL"}
+        assert c.today_source("MFM", "ENERGY_EXPORT_TODAY", bound) == "ENERGY_EXPORT_TOTAL"
+        assert c.today_source("ABT_METER", "ENERGY_IMPORT_TODAY", bound) == "ENERGY_IMPORT_TOTAL"
+
+    def test_a_register_the_meter_sends_is_read_as_sent(self) -> None:
+        bound = {"ENERGY_EXPORT_TODAY", "ENERGY_EXPORT_TOTAL"}
+        assert c.today_source("MFM", "ENERGY_EXPORT_TODAY", bound) is None
+
+    def test_nothing_to_work_it_out_from(self) -> None:
+        assert c.today_source("MFM", "ENERGY_EXPORT_TODAY", {"AC_ACTIVE_POWER"}) is None
+
+    def test_only_a_meter(self) -> None:
+        assert c.today_source("INVERTER", "ENERGY_EXPORT_TODAY", {"ENERGY_EXPORT_TOTAL"}) is None
+
+    def test_only_a_todays_register(self) -> None:
+        assert c.today_source("MFM", "ENERGY_EXPORT_TOTAL", {"ENERGY_EXPORT_TOTAL"}) is None
+
+
+class TestSinceMidnight:
+    """A meter's energy today, from its lifetime register."""
+
+    from zoneinfo import ZoneInfo
+
+    ZONE = ZoneInfo("Asia/Kolkata")
+    # 1 Oct 2026, 00:00 in Kolkata.
+    MIDNIGHT = datetime(2026, 9, 30, 18, 30, tzinfo=UTC)
+    QUARTER = timedelta(minutes=15)
+    HOUR = timedelta(hours=1)
+    LATER = datetime(2026, 11, 1, tzinfo=UTC)
+
+    def _at(self, day: int, hh: int, mm: int = 0) -> datetime:
+        return self.MIDNIGHT + DAY * day + timedelta(hours=hh, minutes=mm)
+
+    def _register(self, *readings: tuple[datetime, float]) -> list[CounterBucket]:
+        # One reading per 15-minute bucket, as a meter read every quarter-hour.
+        return [CounterBucket(start, value, value) for start, value in readings]
+
+    def _quarters(self, day: int, hh: int, values: list[float]) -> list[tuple[datetime, float]]:
+        return [(self._at(day, hh) + self.QUARTER * i, v) for i, v in enumerate(values)]
+
+    def _worked_out(
+        self, buckets: list[CounterBucket], times: list[datetime], interval: timedelta,
+        max_rate: float | None = None,
+    ) -> c.SinceMidnight:
+        return c.since_midnight(buckets, times, interval, width=self.QUARTER, zone=self.ZONE,
+                                now=self.LATER, max_rate_per_hour=max_rate)
+
+    def test_one_row_a_day_is_each_days_energy_and_starts_again_at_midnight(self) -> None:
+        buckets = self._register(
+            (self._at(0, 6), 1000.0), (self._at(0, 12), 1600.0), (self._at(0, 18), 2000.0),
+            (self._at(1, 6), 2000.0), (self._at(1, 12), 2500.0), (self._at(1, 18), 2900.0))
+        result = self._worked_out(buckets, [self._at(0, 0), self._at(1, 0)], DAY)
+        assert result.values["last"] == [1000.0, 900.0]
+        # Each day's own energy, not today's total less yesterday's.
+        assert result.values["change"] == [1000.0, 900.0]
+        assert result.refused == 0
+
+    def test_a_days_total_is_the_dashboards_figure(self) -> None:
+        # The dashboard reads a day from its midnight and integrates it with
+        # `device_advances`; the report's figure for that day must equal it.
+        day_one = self._quarters(1, 0, [5000.0 + 7.5 * i for i in range(40)])
+        buckets = self._register(
+            *self._quarters(0, 20, [4000.0 + 9.0 * i for i in range(16)]), *day_one)
+        result = self._worked_out(buckets, [self._at(0, 0), self._at(1, 0)], DAY)
+        dashboard = device_advances([DeviceSeries(
+            1, "MFM", "MFM", "ENERGY_EXPORT_TOTAL",
+            samples_from_buckets(self._register(*day_one), self.QUARTER, self.LATER))],
+            plant_ac_capacity_kw=None)
+        assert result.values["last"][1] == pytest.approx(dashboard[(1, "ENERGY_EXPORT_TOTAL")])
+        assert result.values["last"][1] == pytest.approx(39 * 7.5)
+
+    def test_hourly_rows_climb_through_the_day_and_their_changes_add_up(self) -> None:
+        buckets = self._register(*self._quarters(0, 6, [100.0 + 10.0 * i for i in range(16)]))
+        hours = [self._at(0, h) for h in range(6, 10)]
+        result = self._worked_out(buckets, hours, self.HOUR)
+        assert result.values["last"] == [30.0, 70.0, 110.0, 150.0]
+        assert result.values["change"] == [30.0, 40.0, 40.0, 40.0]
+        assert sum(v for v in result.values["change"] if v is not None) == 150.0
+
+    def test_a_period_starting_mid_morning_still_counts_the_morning(self) -> None:
+        buckets = self._register(*self._quarters(0, 6, [100.0 + 10.0 * i for i in range(24)]))
+        result = self._worked_out(buckets, [self._at(0, 10), self._at(0, 11)], self.HOUR)
+        assert result.values["last"] == [190.0, 230.0]
+
+    def test_a_backwards_step_is_refused_and_counted_never_a_figure(self) -> None:
+        buckets = self._register(*self._quarters(0, 6, [1000.0, 1100.0, 50.0, 60.0]))
+        result = self._worked_out(buckets, [self._at(0, 0)], DAY)
+        assert result.values["last"] == [110.0]
+        assert result.refused == 1
+
+    def test_a_jump_no_plant_could_make_is_refused(self) -> None:
+        # 5,000 kWh in a quarter-hour from a Plant that can make 1,000 kW.
+        buckets = self._register(*self._quarters(0, 6, [1000.0, 1100.0, 6100.0, 6150.0]))
+        result = self._worked_out(buckets, [self._at(0, 0)], DAY, max_rate=1000.0)
+        assert result.values["last"] == [150.0]
+        assert result.refused == 1
+
+    def test_a_day_with_nothing_read_is_undefined_never_zero(self) -> None:
+        buckets = self._register(*self._quarters(1, 6, [100.0, 110.0]))
+        result = self._worked_out(buckets, [self._at(0, 0), self._at(1, 0)], DAY)
+        assert result.values["last"] == [None, 10.0]
+        assert result.values["change"][0] is None
+
+    def test_a_gaps_energy_is_not_lumped_into_the_row_after_it(self) -> None:
+        buckets = self._register(
+            *self._quarters(0, 6, [100.0, 110.0, 120.0, 130.0]),
+            *self._quarters(0, 9, [300.0, 310.0]))
+        hours = [self._at(0, h) for h in range(6, 10)]
+        result = self._worked_out(buckets, hours, self.HOUR)
+        # The day's total still counts what the silence made...
+        assert result.values["last"] == [30.0, None, None, 210.0]
+        # ...but no one hour is handed it.
+        assert result.values["change"] == [30.0, None, None, None]
+
+    def test_every_summary_has_a_value_for_every_row(self) -> None:
+        buckets = self._register(*self._quarters(0, 6, [100.0, 110.0, 130.0, 160.0]))
+        result = self._worked_out(buckets, [self._at(0, 6)], self.HOUR)
+        assert result.values["max"] == [60.0]
+        assert result.values["min"] == [0.0]
+        assert result.values["avg"] == [pytest.approx((0.0 + 10.0 + 30.0 + 60.0) / 4)]
+        assert {len(v) for v in result.values.values()} == {1}

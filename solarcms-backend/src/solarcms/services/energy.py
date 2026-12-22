@@ -15,6 +15,7 @@ The API passes none — RLS on `devices` already scopes every row it can see.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -43,6 +44,15 @@ from solarcms.domain.tiering import TIERS, Tier
 from solarcms.services import scope
 
 
+@dataclass(frozen=True, slots=True)
+class RegisterBuckets:
+    """One Device's register: its series, and the aggregate buckets it came from."""
+
+    plant_id: int
+    series: DeviceSeries
+    buckets: tuple[CounterBucket, ...]
+
+
 async def read_counter_series(
     session: AsyncSession,
     *,
@@ -61,6 +71,32 @@ async def read_counter_series(
     interpolated rather than bound because no driver can parameterise a table
     name; it comes from the `Tier` enum, never from a caller's input.
     """
+    result: dict[int, list[DeviceSeries]] = {}
+    for item in await read_register_buckets(
+            session, tier=tier, pairs=pairs, start=start, end=end, plant_ids=plant_ids,
+            block_id=block_id, client_id=client_id):
+        result.setdefault(item.plant_id, []).append(item.series)
+    return result
+
+
+async def read_register_buckets(
+    session: AsyncSession,
+    *,
+    tier: Tier,
+    pairs: Sequence[tuple[str, str]],
+    start: datetime,
+    end: datetime | None = None,
+    plant_ids: Sequence[int] | None = None,
+    block_id: int | None = None,
+    client_id: int | None = None,
+    generation_only: bool = True,
+) -> list[RegisterBuckets]:
+    """`read_counter_series`' read, keeping each Device's buckets beside its series —
+    for a caller that cuts a register into days itself (`domain/custom_reports`).
+
+    `generation_only=False` is for a caller asking about Devices the reader
+    chose rather than about the Plant's energy: a custom report's meter column.
+    """
     if plant_ids is None and block_id is None:
         raise ValueError("read_counter_series needs plant_ids or block_id")
     # The ids first, so the view is read for exactly these Devices and Tags
@@ -68,10 +104,11 @@ async def read_counter_series(
     # A meter on another line than the solar output is never a Plant's energy.
     devices = await scope.device_ids(
         session, plant_ids=plant_ids, block_id=block_id, client_id=client_id,
-        type_codes=[type_code for type_code, _tag in pairs], generation_only=True)
+        type_codes=[type_code for type_code, _tag in pairs],
+        generation_only=generation_only)
     tags = await scope.tag_ids(session, [tag_code for _type, tag_code in pairs])
     if not devices or not tags:
-        return {}
+        return []
     scope_sql = ["a.device_id = ANY(:device_ids)", "a.tag_id = ANY(:tag_ids)"]
     params: dict[str, Any] = {
         "start": start, "end": end, "device_ids": devices, "tag_ids": tags,
@@ -129,15 +166,19 @@ async def read_counter_series(
             float(row.min_value) if row.min_value is not None else None,
             float(row.last_value)))
 
-    result: dict[int, list[DeviceSeries]] = {}
-    for entry in grouped.values():
-        result.setdefault(entry["plant_id"], []).append(DeviceSeries(
-            device_id=entry["device_id"], device_code=entry["device_code"],
-            device_type_code=entry["type_code"], tag_code=entry["tag_code"],
-            samples=samples_from_buckets(entry["buckets"], resolution, now),
-            rated_capacity_kw=entry["rated"],
-        ))
-    return result
+    return [
+        RegisterBuckets(
+            plant_id=entry["plant_id"],
+            series=DeviceSeries(
+                device_id=entry["device_id"], device_code=entry["device_code"],
+                device_type_code=entry["type_code"], tag_code=entry["tag_code"],
+                samples=samples_from_buckets(entry["buckets"], resolution, now),
+                rated_capacity_kw=entry["rated"],
+            ),
+            buckets=tuple(entry["buckets"]),
+        )
+        for entry in grouped.values()
+    ]
 
 
 

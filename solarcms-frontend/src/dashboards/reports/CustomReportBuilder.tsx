@@ -5,16 +5,18 @@
  *
  *   1. Plants      one or more
  *   2. Devices     ticked one by one, or a whole group ("all 17 Inverters")
- *   3. Readings    whatever the chosen Devices actually send
+ *   3. Readings    whatever the chosen Devices actually send, and a few the
+ *                  server works out from it: Plant start and stop, and a
+ *                  meter's energy today where it sends only lifetime totals
  *
  * then the period and the interval. The preview runs by itself as choices are
  * made (after a short pause, so ticking ten boxes is one request, not ten),
  * and every download is computed afresh on the server from the same
  * definition (`services/custom_reports`).
  *
- * What it never does: offer a reading a Device does not send, fill a gap with
- * zero, or run a report too large to read — the server refuses that with a
- * sentence saying what to change, and the sentence is shown as it is.
+ * What it never does: offer a reading nothing a Device sends can answer, fill
+ * a gap with zero, or run a report too large to read — the server refuses that
+ * with a sentence saying what to change, and the sentence is shown as it is.
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
