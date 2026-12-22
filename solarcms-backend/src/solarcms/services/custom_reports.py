@@ -16,6 +16,9 @@ notes (Guardrail 23); an interval nobody reported is empty, never zero.
 Plant start and stop are the exception: offered on each Plant's `PLANT_KPI`
 Device like any reading, but worked out per day from the Inverters' history by
 the Plant Status card's own rule (`domain/custom_reports.OPERATING_TAGS`).
+So is a meter's energy today where it sends only lifetime totals: offered as
+the today's register it does not send, and worked out from the lifetime one's
+advance since the Plant's midnight (`domain/custom_reports.since_midnight`).
 """
 
 from __future__ import annotations
@@ -29,23 +32,30 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from solarcms.domain.assumptions import PLANT_START_ABOVE_KW, PLANT_STOP_AT_OR_BELOW_KW
+from solarcms.domain.counters import jump_rate
 from solarcms.domain.custom_reports import (
     LABELS,
     MAX_SOURCE_ROWS,
     OPERATING_DEVICE_TYPE,
     OPERATING_TAGS,
+    TODAY_FROM_LIFETIME,
     DayTransition,
     ReportTooLarge,
+    SinceMidnight,
     changes,
     operating_refusal,
     place_transitions,
     plan,
+    since_midnight,
     summary_for,
+    today_source,
 )
-from solarcms.domain.periods import report_window
-from solarcms.domain.tiering import Tier
+from solarcms.domain.periods import local_midnight, report_window
+from solarcms.domain.slots import METER_TYPES
+from solarcms.domain.tiering import TIERS, Tier
 from solarcms.schemas.reports import CustomReportDefinition
 from solarcms.services import operating
+from solarcms.services.energy import read_register_buckets
 from solarcms.services.report_tables import Column, PlantInfo, ReportTable, period_notes
 
 
@@ -112,6 +122,22 @@ async def catalog(session: AsyncSession, plant_ids: list[int]) -> dict[str, Any]
                     {"code": t.code, "name": t.name, "unit": None,
                      "category": t.category, "cumulative": False}
                     for t in operating_tags)
+        # A meter's energy today, on a meter that sends only lifetime totals:
+        # offered as the register it does not send, worked out in `build`.
+        worked_out = [
+            (d.id, code) for d in devices for code in TODAY_FROM_LIFETIME
+            if today_source(d.type_code, code, {t["code"] for t in tags.get(d.id, [])})]
+        if worked_out:
+            today_tags = {t.code: t for t in (await session.execute(text("""
+                SELECT code, name, unit, category, is_cumulative FROM tags WHERE code = ANY(:codes)
+            """), {"codes": list(TODAY_FROM_LIFETIME)})).all()}
+            for device_id, code in worked_out:
+                if (t := today_tags.get(code)) is not None:
+                    tags[device_id].append({
+                        "code": t.code, "name": t.name, "unit": t.unit,
+                        "category": t.category, "cumulative": t.is_cumulative})
+            for device_id in {device_id for device_id, _code in worked_out}:
+                tags[device_id].sort(key=lambda tag: tag["code"])
     return {
         "plants": [{"id": p.id, "code": p.code, "name": p.name, "timezone": p.timezone,
                     "client_code": p.client_code} for p in plants],
@@ -129,7 +155,7 @@ async def build(
     devices = {
         row.id: row for row in (await session.execute(text("""
             SELECT d.id, d.code, d.plant_id, p.code AS plant_code, p.name AS plant_name,
-                   p.timezone, p.client_id, dt.code AS type_code
+                   p.timezone, p.client_id, p.ac_capacity_kw, dt.code AS type_code
               FROM devices d JOIN plants p ON p.id = d.plant_id
               JOIN device_models dm ON dm.id = d.device_model_id
               JOIN device_types dt ON dt.id = dm.device_type_id
@@ -171,11 +197,26 @@ async def build(
         return (ref.tag_code in OPERATING_TAGS
                 and devices[ref.device_id].type_code == OPERATING_DEVICE_TYPE)
 
+    # A meter's energy today, worked out where the meter sends none of its own.
+    bound = await _bound_tags(
+        session, [i for i in device_ids if devices[i].type_code in METER_TYPES],
+        [*TODAY_FROM_LIFETIME, *TODAY_FROM_LIFETIME.values()])
+    sources = {
+        (ref.device_id, ref.tag_code): lifetime for ref in definition.series
+        if (lifetime := today_source(devices[ref.device_id].type_code, ref.tag_code,
+                                     bound.get(ref.device_id, set())))}
+
+    # The Plant is named in a heading only when there is more than one to tell apart.
+    several_plants = len({d.plant_id for d in devices.values()}) > 1
     operating_refs = [ref for ref in definition.series if is_operating(ref)]
-    read_refs = [ref for ref in definition.series if not is_operating(ref)]
+    read_refs = [ref for ref in definition.series
+                 if not is_operating(ref) and (ref.device_id, ref.tag_code) not in sources]
     times = [window.start + report_plan.interval * i for i in range(report_plan.rows)]
     transitions, operating_notes = await _operating_transitions(
         session, operating_refs, devices, window.start, window.end, definition, now)
+    worked_out, today_notes = await _today_from_lifetime(
+        session, sources, devices, tags, Tier(report_plan.tier), window.start, window.end,
+        times, report_plan.interval, now, several_plants=several_plants)
 
     view = f"{report_plan.tier}_v"
     read_devices = sorted({ref.device_id for ref in read_refs})
@@ -207,8 +248,6 @@ async def build(
         by_series[(row.device_id, row.tag_id)][row.interval_start] = row
         flagged += int(row.flagged or 0)
 
-    # The Plant is named in a heading only when there is more than one to tell apart.
-    several_plants = len({d.plant_id for d in devices.values()}) > 1
     columns = [Column("time", "Time", "datetime")]
     table_rows: list[dict[str, Any]] = [
         {"time": moment.astimezone(zone).isoformat()} for moment in times]
@@ -237,7 +276,10 @@ async def build(
             "" if tag.unit in ("code", "bool") else (tag.unit or ""), _digits(tag.unit)))
         summaries[LABELS[how]].append(tag.name)
         series = by_series.get((ref.device_id, tag.id), {})
-        if how == "change":
+        if (ref.device_id, ref.tag_code) in sources:
+            result = worked_out.get((ref.device_id, ref.tag_code))
+            values = result.values[how] if result else [None] * len(times)
+        elif how == "change":
             lasts = [_float(series[t].last_v) if t in series else None for t in times]
             firsts = [_float(series[t].first_v) if t in series else None for t in times]
             values = changes(lasts, firsts)
@@ -265,6 +307,7 @@ async def build(
         f"{' and others' if len(set(names)) > 4 else ''}"
         for label, names in summaries.items()) if summaries else "") + ".")
     table.notes.extend(operating_notes)
+    table.notes.extend(today_notes)
     if definition.aggregation == "change" and LABELS["change"] not in summaries:
         table.notes.append("“Change” applies to registers only; none of these readings is one, "
                            "so each keeps its own summary.")
@@ -331,6 +374,87 @@ async def _operating_transitions(
         "with no restart after it — the Plant Status card's rule, a proposed one. "
         "“by …” marks one that fell in a silence: the time it was first heard. A day still "
         "generating at its last reading has no stop.")
+    return out, notes
+
+
+async def _bound_tags(
+    session: AsyncSession, device_ids: list[int], codes: list[str],
+) -> dict[int, set[str]]:
+    """Which of `codes` each Device has an enabled binding to."""
+    if not device_ids:
+        return {}
+    rows = (await session.execute(text("""
+        SELECT b.device_id, t.code
+          FROM device_tag_bindings b JOIN tags t ON t.id = b.tag_id
+         WHERE b.device_id = ANY(:ids) AND b.enabled AND t.code = ANY(:codes)
+    """), {"ids": device_ids, "codes": codes})).all()
+    out: dict[int, set[str]] = defaultdict(set)
+    for row in rows:
+        out[row.device_id].add(row.code)
+    return out
+
+
+async def _today_from_lifetime(
+    session: AsyncSession, sources: dict[tuple[int, str], str], devices: dict[int, Any],
+    tags: dict[str, Any], tier: Tier, start: datetime, end: datetime,
+    times: list[datetime], interval: timedelta, now: datetime, *, several_plants: bool,
+) -> tuple[dict[tuple[int, str], SinceMidnight], list[str]]:
+    """A meter's energy today, from its lifetime register, row by row — and the notes.
+
+    Keyed by (Device, today's Tag). Read as the dashboard's "Energy Exported"
+    reads it (`read_register_buckets`), from the earliest midnight among the
+    meters' Plants — so a period starting at 10:00 still counts the morning —
+    and never only the meters that measure the solar output: the reader chose
+    this meter.
+    """
+    if not sources:
+        return {}, []
+    zones = {device_id: ZoneInfo(devices[device_id].timezone) for device_id, _tag in sources}
+    since = min(local_midnight(start.astimezone(zone).date(), zone) for zone in zones.values())
+    found = await read_register_buckets(
+        session, tier=tier,
+        pairs=sorted({(devices[device_id].type_code, lifetime)
+                      for (device_id, _tag), lifetime in sources.items()}),
+        start=since, end=end,
+        plant_ids=sorted({devices[device_id].plant_id for device_id, _tag in sources}),
+        generation_only=False)
+    registers = {(item.series.device_id, item.series.tag_code): item for item in found}
+    width = next(spec.resolution for spec in TIERS if spec.tier == tier)
+
+    def named(device_id: int) -> str:
+        device = devices[device_id]
+        return f"{device.plant_code} · {device.code}" if several_plants else str(device.code)
+
+    out: dict[tuple[int, str], SinceMidnight] = {}
+    refused: set[str] = set()
+    for (device_id, tag_code), lifetime in sources.items():
+        register = registers.get((device_id, lifetime))
+        if register is None:
+            continue
+        result = since_midnight(
+            register.buckets, times, interval, width=width, zone=zones[device_id], now=now,
+            max_rate_per_hour=jump_rate(
+                register.series, _float(devices[device_id].ac_capacity_kw)))
+        out[(device_id, tag_code)] = result
+        if result.refused:
+            refused.add(named(device_id))
+
+    meters = sorted({named(device_id) for device_id, _tag in sources})
+    readings = sorted({tags[tag_code].name for _device, tag_code in sources})
+    one = len(meters) == 1
+    register_of = "the meter's lifetime register" if one else "each meter's lifetime register"
+    notes = [
+        f"{' and '.join(readings)} for {', '.join(meters)} "
+        f"{'is' if len(readings) == 1 else 'are'} worked out from {register_of}: how far it "
+        "had advanced since its first reading after the Plant's midnight, as the dashboard's "
+        "Energy Exported and Energy Imported are, because "
+        f"{'that meter sends' if one else 'those meters send'} no register of today's energy. "
+        "Provisional until the client says which register is binding (OPEN-14)."]
+    if refused:
+        notes.append(
+            f"A lifetime-register step of {', '.join(sorted(refused))} went backwards or jumped "
+            "further than the Plant could produce and was not counted; the energy today after "
+            "it is short by an amount this report cannot state.")
     return out, notes
 
 
