@@ -462,9 +462,10 @@ def test_a_derived_tag_observes_its_own_throttle() -> None:
         min_interval_s=60,
     )
     payload = {"VoltageRY": "11.37", "VoltageYB": "11.43", "VoltageBR": "11.31"}
+    # Five seconds later in the same clock minute: the minute has its reading.
     result = decode(
-        "KULAR_GREEN/DATA", payload, _resolution((throttled,)), now,
-        last_written={13: now - timedelta(seconds=5)},
+        "KULAR_GREEN/DATA", payload, _resolution((throttled,)), now + timedelta(seconds=5),
+        last_written={13: now},
     )
     assert "HV_VOLTAGE_AVG" not in {r.tag_code for r in result.readings}
 

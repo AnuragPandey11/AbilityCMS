@@ -151,6 +151,11 @@ class ReportTable:
     # (row index, column key, why) — a figure shown unaltered but outside what
     # the quantity can physically be (Guardrail 33).
     flags: list[tuple[int, str, str]] = field(default_factory=list)
+    # (row index, column key) — a value that arrived and was rejected, shown as
+    # it arrived because its row has nothing accepted (a custom report; the
+    # user's decision, 27 Dec 2026). Every rendering marks it `REJECTED_MARK`,
+    # as text, so a spreadsheet does not add it up.
+    rejected: list[tuple[int, str]] = field(default_factory=list)
     source_tier: str | None = None
     truncated: bool = False
     # A custom report's own name; the standard ones are titled by their kind.
@@ -1264,6 +1269,7 @@ def to_payload(table: ReportTable, now: datetime) -> dict[str, Any]:
         "rows": [_json_row(table.columns, row) for row in table.rows],
         "flags": [{"row": index, "key": key, "reason": reason}
                   for index, key, reason in table.flags],
+        "rejected": [{"row": index, "key": key} for index, key in table.rejected],
         "notes": table.notes,
         "truncated": table.truncated,
         "generated_at": now,
@@ -1313,13 +1319,25 @@ def display(column: Column, value: Any, *, thousands: bool = True) -> str:
     return f"{number:,.{column.digits}f}" if thousands else f"{number:.{column.digits}f}"
 
 
+# Beside a value that arrived and was rejected (`ReportTable.rejected`).
+REJECTED_MARK = "*"
+
+
+def _marked(text: str) -> str:
+    return f"{text} {REJECTED_MARK}"
+
+
 def render_csv(table: ReportTable) -> str:
     """Header and rows only — no title block, so it opens as a table anywhere."""
     buffer = io.StringIO()
     writer = csv.writer(buffer)
+    rejected = set(table.rejected)
     writer.writerow([c.heading for c in table.columns])
-    for row in table.rows:
-        writer.writerow([display(c, row.get(c.key), thousands=False) for c in table.columns])
+    for index, row in enumerate(table.rows):
+        writer.writerow([
+            _marked(shown) if (index, c.key) in rejected and shown else shown
+            for c in table.columns
+            for shown in (display(c, row.get(c.key), thousands=False),)])
     return buffer.getvalue()
 
 
@@ -1347,10 +1365,16 @@ def render_xlsx(table: ReportTable) -> bytes:
     sheet.row_dimensions[header_row].height = 30
 
     line = header_row
-    for row in table.rows:
+    rejected = set(table.rejected)
+    for row_index, row in enumerate(table.rows):
         line += 1
         for index, column in enumerate(table.columns, start=1):
             value = row.get(column.key)
+            if value is not None and (row_index, column.key) in rejected:
+                # Text, so a sum over the column leaves a rejected value out.
+                cell = sheet.cell(row=line, column=index, value=_marked(display(column, value)))
+                cell.alignment = Alignment(horizontal="right")
+                continue
             if value is None:
                 # A grey dash, never a zero, for "nothing to read".
                 cell = sheet.cell(row=line, column=index, value="—")
@@ -1398,12 +1422,14 @@ def render_html(table: ReportTable) -> str:
     """The PDF's source, and the printable page when PDF rendering is absent."""
     esc = html.escape
     flagged = {(index, key) for index, key, _reason in table.flags}
+    rejected = set(table.rejected)
     head = "".join(f"<th>{esc(c.heading)}</th>" for c in table.columns)
     body = "".join(
         "<tr>" + "".join(
             f"<td class='{'t' if c.kind in ('text', 'date', 'month', 'datetime') else 'n'}"
-            f"{' f' if (index, c.key) in flagged else ''}'>"
-            f"{esc(display(c, row.get(c.key)) or '—')}</td>"
+            f"{' f' if (index, c.key) in flagged or (index, c.key) in rejected else ''}'>"
+            f"{esc(display(c, row.get(c.key)) or '—')}"
+            f"{' ' + REJECTED_MARK if (index, c.key) in rejected else ''}</td>"
             for c in table.columns) + "</tr>"
         for index, row in enumerate(table.rows)
     ) or f"<tr><td colspan='{len(table.columns)}' class='m'>No rows.</td></tr>"

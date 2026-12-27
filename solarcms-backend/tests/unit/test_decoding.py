@@ -179,10 +179,11 @@ class TestDecode:
         assert result.unmapped_keys == ["unknown_key"]
         assert len(result.readings) == 1
 
-    def test_throttle_drops_a_reading_inside_min_interval(self) -> None:
+    def test_throttle_drops_a_second_reading_in_the_same_window(self) -> None:
+        # NOW is 12:00:00, so ten seconds later is the same clock minute.
         res = resolution(binding(min_interval_s=60))
-        result = decode("t", {"pa": "1"}, res, NOW,
-                        last_written={1: NOW - timedelta(seconds=10)})
+        result = decode("t", {"pa": "1"}, res, NOW + timedelta(seconds=10),
+                        last_written={1: NOW})
         assert result.readings == []
         assert result.throttled_keys == ["pa"]
 
@@ -191,6 +192,36 @@ class TestDecode:
         result = decode("t", {"pa": "1"}, res, NOW,
                         last_written={1: NOW - timedelta(seconds=61)})
         assert len(result.readings) == 1
+
+    def test_throttle_keeps_the_first_reading_of_the_next_window(self) -> None:
+        # 11:59:50 and 12:00:00 are ten seconds apart and in different clock
+        # minutes: each minute keeps its first reading, however soon after the
+        # last one kept. "60 s since the last" refused this one.
+        res = resolution(binding(min_interval_s=60))
+        result = decode("t", {"pa": "1"}, res, NOW,
+                        last_written={1: NOW - timedelta(seconds=10)})
+        assert len(result.readings) == 1
+
+    def test_a_device_sending_every_49s_has_a_reading_in_every_minute(self) -> None:
+        # ARISHT's Inverters (27 Dec 2026). "60 s since the last one kept"
+        # stored every second message — one reading per 98 s — and a third of
+        # the rows of a one-minute report were empty. One per clock minute
+        # leaves none empty, and still stores no more than one a minute.
+        res = resolution(binding(min_interval_s=60))
+        last: dict[int, datetime] = {}
+        minutes: list[int] = []
+        for step in range(74):   # an hour of messages, 49 s apart
+            now = NOW + timedelta(seconds=7 + 49 * step)
+            if decode("t", {"pa": "1"}, res, now, last_written=dict(last)).readings:
+                last[1] = now
+                minutes.append(int((now - NOW).total_seconds() // 60))
+        assert minutes == list(range(60))
+
+    def test_a_reading_stamped_before_the_last_one_kept_is_throttled(self) -> None:
+        res = resolution(binding(min_interval_s=60))
+        result = decode("t", {"pa": "1"}, res, NOW - timedelta(seconds=90),
+                        last_written={1: NOW})
+        assert result.readings == []
 
     def test_throttle_at_60s_against_the_observed_278ms_cadence(self) -> None:
         # The broker publishes every ~2.78s; with min_interval_s=60 only the first

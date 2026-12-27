@@ -1451,6 +1451,16 @@ MIN_INTERVAL_S_CUMULATIVE: Final = 60
 LIVE_ROLLUP_HEARTBEAT_S: Final = 5
 HEALTH_SWEEP_INTERVAL_S: Final = 60
 
+# How long a custom report repeats a reading's latest value in the rows after
+# it, as a multiple of how often that reading is stored (the slower of its
+# Device's interval and its own throttle) — the user's choice, 27 Dec 2026.
+# A reading stored every 98 s leaves one row in three of a one-minute report
+# empty, and to the client's client an empty cell read as data the platform had
+# lost. Past this the cell is empty again: a Device silent for longer was not
+# measured, and a figure repeated across an outage is one nobody read
+# (Guardrail 23). Reports only — no figure is worked out from a held value.
+REPORT_HOLD_MULTIPLIER: Final = 5
+
 # Health classification multipliers of expected_interval_s (BACKEND_SPEC §10.2)
 HEALTH_DEGRADED_MULTIPLIER: Final = 2
 HEALTH_OFFLINE_MULTIPLIER: Final = 10

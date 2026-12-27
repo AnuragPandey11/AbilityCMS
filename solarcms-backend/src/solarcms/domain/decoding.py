@@ -342,6 +342,31 @@ def classify_quality(
     return QUALITY_GOOD
 
 
+def inside_throttle(written_at: datetime | None, now: datetime, min_interval_s: int) -> bool:
+    """Whether a Tag already has its reading for the storage window `now` is in.
+
+    A Tag is stored at most once per `min_interval_s`, and the windows are cut
+    on the clock: with 60 s, the **first reading of every clock minute** is
+    kept. It was "60 s since the last one kept", which on a Device sending
+    every 49 s kept every *second* message — one reading per 98 s, never one a
+    minute — so a third of the rows of a one-minute report were empty and every
+    coverage figure, which expects one reading per `min_interval_s`, read ~60%
+    on a Plant that was sending everything (ARISHT, 27 Dec 2026). The bound on
+    what is stored is unchanged: one row per Tag per window. Windows are cut on
+    the epoch, as the aggregate tiers' buckets are, so a 60 s Tag has one
+    reading in every one-minute bucket its Device sent anything in.
+
+    ⚠ A Device slower than the window still leaves windows empty — nothing was
+    sent in them — and two readings may now be seconds apart across a window's
+    edge, where they were always `min_interval_s` apart.
+    """
+    if min_interval_s <= 0 or written_at is None:
+        return False
+    if now < written_at:
+        return True
+    return written_at.timestamp() // min_interval_s == now.timestamp() // min_interval_s
+
+
 def decode(
     topic: str,
     payload: dict[str, object],
@@ -395,12 +420,7 @@ def decode(
 
         # Throttle before doing any further work. A Tag's min_interval_s is the
         # deliberate write rate; the broker may publish far faster.
-        written_at = last_written.get(binding.tag_id)
-        if (
-            binding.min_interval_s > 0
-            and written_at is not None
-            and (now - written_at) < timedelta(seconds=binding.min_interval_s)
-        ):
+        if inside_throttle(last_written.get(binding.tag_id), now, binding.min_interval_s):
             result.throttled_keys.append(source_key)
             continue
 
@@ -569,12 +589,7 @@ def derive(
         # received one is. Without this, a broker publishing every 2.8s would
         # produce a derived row per formula per message — the throttle a Device's
         # own Tags observe, silently bypassed by the values we add ourselves.
-        written_at = written_at_by_tag.get(spec.tag_id)
-        if (
-            spec.min_interval_s > 0
-            and written_at is not None
-            and (now - written_at) < timedelta(seconds=spec.min_interval_s)
-        ):
+        if inside_throttle(written_at_by_tag.get(spec.tag_id), now, spec.min_interval_s):
             continue
         # Range checking applies to a computed value exactly as it does to a
         # received one. A DC POWER of 40,000 kW from a 3% efficiency reading is
