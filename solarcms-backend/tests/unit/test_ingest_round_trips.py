@@ -400,15 +400,86 @@ async def test_a_whole_message_withdraws_nothing_for_being_old(
     assert 3 not in calls.pipelines[-1]["cleared"]
 
 
-async def test_the_alarm_stream_is_told_how_far_short_two_kept_readings_may_fall(
-        worker: Any) -> None:
-    # RESOLUTION sends every 30 s; its Tags are unthrottled here, so no slack.
+async def test_an_unthrottled_tags_alarm_entries_carry_no_window(worker: Any) -> None:
     w, _calls = worker
     await w.handle("scms/v1/C/P/M/INV1", message(10, 100))
-    assert {entry["slack_s"] for entry in w.batch.stream_entries} == {0.0}
+    assert {entry["window_s"] for entry in w.batch.stream_entries} == {0}
 
 
-async def test_a_throttled_tags_alarm_entries_carry_one_sending_interval(
+async def test_a_cut_message_carrying_every_input_still_works_its_formula_out(
+        worker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Where the cut falls moves with the values' lengths. A message cut after
+    # all three phases must give their average — and when two of them are
+    # passed over as already kept this minute, from what was kept seconds ago.
+    throttled = DeviceResolution(
+        device_id=7, client_id=1, plant_id=2, expected_interval_s=30,
+        bindings={key: TagBinding(source_key=key, tag_id=tag_id, tag_code=code,
+                                  min_interval_s=60)
+                  for key, tag_id, code in (("VBR", 1, "AC_VOLTAGE_BR"),
+                                            ("VRY", 2, "AC_VOLTAGE_RY"),
+                                            ("VYB", 3, "AC_VOLTAGE_YB"))},
+        derived=PHASES.derived)
+
+    async def cached(_topic: str) -> DeviceResolution:
+        return throttled
+
+    monkeypatch.setattr(ingest_module, "resolve_cached", cached)
+    w, calls = worker
+    # Cut inside VBR: VRY and VYB kept, no average.
+    await w.handle("t", b'{"VRY": "804.0", "VYB": "802.0", "VBR": "80')
+    assert 4 not in w._devices[7].current
+    # Seconds later, cut after all three: VRY and VYB are inside their window.
+    memory = w._devices[7]
+    for tag_id in (2, 3):
+        memory.throttle[tag_id] = datetime.now(UTC)
+    await w.handle("t", b'{"VRY": "804.0", "VYB": "802.0", "VBR": "800.5", "PAC": "19')
+    assert memory.current[4] == pytest.approx((804.0 + 802.0 + 800.5) / 3)
+    assert 4 not in calls.pipelines[-1]["cleared"]
+
+
+async def test_a_value_rejected_by_a_cut_message_is_not_also_withdrawn(
+        worker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Rejected and cleared at once, the screen dropped the "rejected" mark.
+    ranged = DeviceResolution(
+        device_id=7, client_id=1, plant_id=2, expected_interval_s=30,
+        bindings={"PAC": TagBinding(source_key="PAC", tag_id=10, tag_code="AC_ACTIVE_POWER"),
+                  "EFF": TagBinding(source_key="EFF", tag_id=11,
+                                    tag_code="INVERTER_EFFICIENCY", valid_min=0, valid_max=100),
+                  "TM": TagBinding(source_key="TM", tag_id=12, tag_code="MODULE_TEMPERATURE")})
+
+    async def cached(_topic: str) -> DeviceResolution:
+        return ranged
+
+    monkeypatch.setattr(ingest_module, "resolve_cached", cached)
+    w, calls = worker
+    await w.handle("t", b'{"PAC": "0.0", "EFF": "0.0", "TM": "20.0"}')
+    w._devices[7].throttle.clear()
+    await w.handle("t", b'{"PAC": "198.8", "EFF": "-1", "TM')
+    written = calls.pipelines[-1]
+    assert 11 in written["rejected"] and 11 not in written["cleared"]
+    assert 12 in written["cleared"]          # no stamp: not stored in a quarter-hour
+
+
+async def test_a_tag_kept_too_rarely_to_judge_is_never_withdrawn_for_being_old(
+        worker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    slow = DeviceResolution(
+        device_id=7, client_id=1, plant_id=2, expected_interval_s=30,
+        bindings={"PAC": TagBinding(source_key="PAC", tag_id=10, tag_code="AC_ACTIVE_POWER"),
+                  "SN": TagBinding(source_key="SN", tag_id=13, tag_code="SERIAL",
+                                   min_interval_s=3600)})
+
+    async def cached(_topic: str) -> DeviceResolution:
+        return slow
+
+    monkeypatch.setattr(ingest_module, "resolve_cached", cached)
+    w, calls = worker
+    await w.handle("t", b'{"PAC": "0.0", "SN": "7"}')
+    w._devices[7].throttle[13] = datetime.now(UTC) - timedelta(minutes=40)
+    await w.handle("t", b'{"PAC": "198.8", "XX": "1')
+    assert 13 not in calls.pipelines[-1]["cleared"]
+
+
+async def test_a_throttled_tags_alarm_entries_carry_its_window(
         worker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     throttled = DeviceResolution(
         device_id=7, client_id=1, plant_id=2, expected_interval_s=30,
@@ -421,4 +492,4 @@ async def test_a_throttled_tags_alarm_entries_carry_one_sending_interval(
     monkeypatch.setattr(ingest_module, "resolve_cached", cached)
     w, _calls = worker
     await w.handle("t", b'{"PAC": 10}')
-    assert [entry["slack_s"] for entry in w.batch.stream_entries] == [30.0]
+    assert [entry["window_s"] for entry in w.batch.stream_entries] == [60]

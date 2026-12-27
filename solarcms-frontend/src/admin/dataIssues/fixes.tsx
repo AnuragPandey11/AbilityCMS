@@ -185,12 +185,19 @@ export function RowSummary({ issue, timezone }: { issue: DataIssue; timezone: st
     case "messages_cut_off": {
       const cut = num(issue, "cut_off") ?? 0;
       const unreadable = num(issue, "unreadable") ?? 0;
+      const cutShort = num(issue, "cut_short") ?? 0;
       return (
         <>
           <Line>
-            {cut > 0 ? `${cut.toLocaleString()} cut off` : ""}
-            {cut > 0 && unreadable > 0 ? ", " : ""}
-            {unreadable > 0 ? `${unreadable.toLocaleString()} unreadable` : ""}
+            {[
+              cut > 0 ? `${cut.toLocaleString()} cut off` : null,
+              cutShort > 0 ? `${cutShort.toLocaleString()} cut off with nothing kept` : null,
+              unreadable - cutShort > 0
+                ? `${(unreadable - cutShort).toLocaleString()} unreadable`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(", ")}
             <Muted inline>of {(num(issue, "messages") ?? 0).toLocaleString()} kept in the last day</Muted>
           </Line>
           {/* The latest one's own account: where it was cut and how it ended. */}
@@ -370,6 +377,7 @@ export function RowFix({ issue, ctx }: { issue: DataIssue; ctx: FixContext }): J
     case "binding_silent": {
       const deviceId = issue.device_id;
       const bindingId = num(issue, "binding_id");
+      if (bool(issue, "arrives_cut_off")) return <WhileCutOff />;
       return (
         <Button
           disabled={busy || deviceId === null || bindingId === null}
@@ -404,6 +412,7 @@ export function RowFix({ issue, ctx }: { issue: DataIssue; ctx: FixContext }): J
     case "strings_not_arriving": {
       const deviceId = issue.device_id;
       const bindingIds = numbers(issue, "binding_ids");
+      if (bool(issue, "arrives_cut_off")) return <WhileCutOff />;
       return (
         <Button
           disabled={busy || deviceId === null || bindingIds.length === 0}
@@ -481,6 +490,22 @@ export function RowFix({ issue, ctx }: { issue: DataIssue; ctx: FixContext }): J
     default:
       return null;
   }
+}
+
+/**
+ * In place of "Stop expecting it" while the Device's messages arrive cut off.
+ *
+ * The cut removes the readings at a message's end, so a reading can be missing
+ * for that reason alone. Switching its mapping off then loses it in every
+ * whole message too, and for good once the gateway is fixed — so the switch is
+ * not offered until the messages arrive whole (the server's `arrives_cut_off`).
+ */
+function WhileCutOff(): JSX.Element {
+  return (
+    <span className="text-xs text-ink-faint">
+      Not offered for switching off while this Device&apos;s messages arrive cut off.
+    </span>
+  );
 }
 
 /** Register a topic nobody registered — or, for string topics, their owner. */

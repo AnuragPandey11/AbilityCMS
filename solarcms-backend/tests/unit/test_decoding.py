@@ -23,6 +23,8 @@ from solarcms.domain.decoding import (
     parse_topic,
     readable_text,
     salvage_cut_off,
+    storable_json,
+    unreadable_reason,
 )
 
 CANONICAL = TopicPattern(
@@ -411,3 +413,48 @@ class TestCutOffMessage:
         assert found is not None
         assert found.length == 9000 and len(found.values) > 400
         assert len(kept_text(whole.encode())) == 4000
+
+
+class TestUnreadableReason:
+    """Whether a message nothing could be read from merely stops early."""
+
+    def _reason(self, text: str) -> str:
+        import json
+        with pytest.raises(json.JSONDecodeError) as caught:
+            json.loads(text)
+        return unreadable_reason(text, caught.value)
+
+    def test_an_envelope_cut_inside_its_readings_ends_early(self) -> None:
+        cut = '{"device": "INV", "readings": [{"tag": "PAC", "value": "1"}, {"tag": "VR'
+        assert salvage_cut_off(cut) is None
+        assert self._reason(cut).startswith(
+            f"undecodable payload (ends early at {len(cut)} characters)")
+
+    def test_a_message_cut_before_its_first_reading_ends_early(self) -> None:
+        assert self._reason('{"PAC": "19').startswith("undecodable payload (ends early")
+
+    @pytest.mark.parametrize("text", [
+        '{"F": 50.1, "CE": 370,091.0, "DE": 778.4}',    # malformed, with its end
+        '{"A": 1, "B": 2, "C": 3, "D": nan}',
+        "not a message, at all",
+    ])
+    def test_a_message_wrong_before_its_end_does_not(self, text: str) -> None:
+        reason = self._reason(text)
+        assert reason.startswith("undecodable payload: ")
+
+    def test_both_are_still_counted_as_unreadable(self) -> None:
+        assert self._reason('{"PAC": "19').startswith("undecodable payload")
+
+
+class TestStorableJson:
+    def test_a_bare_nan_or_infinity_is_written_as_text_jsonb_accepts(self) -> None:
+        import json
+        # Python reads and writes them; JSON has no such number and Postgres
+        # refuses the row — and with it every Plant's readings in that batch.
+        text = storable_json(json.loads('{"P": NaN, "Q": Infinity, "R": [1, -Infinity]}'))
+        assert "NaN" not in text.replace('"nan"', "") and "Infinity" not in text
+        assert json.loads(text) == {"P": "nan", "Q": "inf", "R": [1, "-inf"]}
+
+    def test_an_ordinary_payload_is_written_as_it_was(self) -> None:
+        assert storable_json({"PAC": "198.8", "N": 3, "X": None}) == \
+            '{"PAC": "198.8", "N": 3, "X": null}'

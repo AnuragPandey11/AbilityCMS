@@ -34,7 +34,7 @@ import signal
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import aiomqtt
@@ -45,10 +45,8 @@ from solarcms.cache.heartbeat import Heartbeat
 from solarcms.config import Settings, get_settings
 from solarcms.db.rls import INGEST_ROLE, SecurityContext
 from solarcms.db.session import asyncpg_connect_args, dispose_engine, scoped_session
-from solarcms.domain.alarm_logic import sampling_slack
 from solarcms.domain.decoding import (
     KEPT_TEXT_KEY,
-    UNREADABLE_REASON,
     DecodedReading,
     DeviceResolution,
     TopicPattern,
@@ -58,6 +56,7 @@ from solarcms.domain.decoding import (
     readable_text,
     salvage_cut_off,
     storable_json,
+    unreadable_reason,
 )
 from solarcms.logging import RepeatGate, configure_logging, get_logger
 from solarcms.workers.delivery import PendingAck, RedeliveryFilter, fingerprint
@@ -278,7 +277,8 @@ class IngestWorker:
             # What arrived is kept beside the error. It was thrown away — an
             # empty `{}` in its place — so nobody could be shown what a gateway
             # had sent, and nothing could ever be recovered from it.
-            salvaged = salvage_cut_off(readable_text(payload_bytes))
+            arrived = readable_text(payload_bytes)
+            salvaged = salvage_cut_off(arrived)
             if salvaged is None:
                 # Whose it is comes from the topic, which arrived whole
                 # (Guardrail 5) — so the Device's own Client can be shown that
@@ -287,7 +287,7 @@ class IngestWorker:
                 known = owner if isinstance(owner, DeviceResolution) else None
                 await self._quarantine(
                     topic, {KEPT_TEXT_KEY: kept_text(payload_bytes)}, now,
-                    f"{UNREADABLE_REASON}: {exc}",
+                    unreadable_reason(arrived, exc),
                     client_id=known.client_id if known else None,
                     device_id=known.device_id if known else None)
                 return
@@ -326,9 +326,15 @@ class IngestWorker:
             # the last message that did: at midday that is last night's value.
             # MAHAVIR's cut message ends inside `VYB`; with the night's 0.0 V
             # standing for it, the average of the three phases was stored as
-            # 534.8 V, good, every minute of daylight. A formula is worked out
-            # from this message's own values or not at all.
-            standing = {}
+            # 534.8 V, good, every minute of daylight. So only the readings
+            # this message carried keep their standing value — which is theirs
+            # from this same throttle window, where `decode` passes them over
+            # as already kept — and a formula needing any other is not worked
+            # out. ⚠ Not emptied: that left a formula uncomputed, and withdrew
+            # it, on a message that carried every input whole.
+            carried = {binding.tag_code for key, binding in resolution.bindings.items()
+                       if key in payload}
+            standing = {code: value for code, value in standing.items() if code in carried}
 
         result = decode(
             topic, payload, resolution, now,
@@ -498,6 +504,8 @@ class IngestWorker:
         # becomes the Tag's current value — for the screens, and for the
         # formulas that read standing values (`domain/decoding.current_state`).
         state = current_state(readings, unresolved or {}, resolution)
+        kept_every = {b.tag_id: b.min_interval_s for b in resolution.bindings.values()}
+        kept_every.update((d.tag_id, d.min_interval_s) for d in resolution.derived)
         cleared = list(state.cleared)
         if note is not None:
             # A cut-off message keeps the Device's current values alive (every
@@ -505,13 +513,20 @@ class IngestWorker:
             # it never finishes — last night's, shown as now for the whole day.
             # Whole, the same messages were quarantined and the values lapsed.
             # So a value nothing has refreshed inside that time is withdrawn:
-            # every Tag that still arrives is stored at least once per throttle
-            # window, well inside it.
-            fresh = now - timedelta(seconds=keys.LIVE_DEVICE_TTL_S)
-            cleared.extend(
-                tag_id for tag_id in memory.current
-                if tag_id not in state.accepted and tag_id not in cleared
-                and memory.throttle.get(tag_id, fresh) <= fresh)
+            # every Tag that still arrives is stored once per throttle window.
+            # ⚠ Its last store is the stamp in `memory.throttle`, which Redis
+            # keeps as long as the value itself (`THROTTLE_TTL_S`), so a
+            # missing stamp is an old one — except for a Tag kept so rarely
+            # that two of its windows outlast it, which is never judged.
+            life = keys.LIVE_DEVICE_TTL_S
+            for tag_id in memory.current:
+                if tag_id in state.accepted or tag_id in state.rejected or tag_id in cleared:
+                    continue
+                if 2 * kept_every.get(tag_id, 0) > life:
+                    continue
+                stamp = memory.throttle.get(tag_id)
+                if stamp is None or (now - stamp).total_seconds() > life:
+                    cleared.append(tag_id)
         written = [r.tag_id for r in readings]
         cumulative = {b.tag_id for b in resolution.bindings.values() if b.cumulative}
         counters = {tag_id: value for tag_id, value in state.accepted.items()
@@ -539,16 +554,13 @@ class IngestWorker:
             False, note,
         ))
 
-        kept_every = {b.tag_id: b.min_interval_s for b in resolution.bindings.values()}
-        kept_every.update((d.tag_id, d.min_interval_s) for d in resolution.derived)
         self.batch.stream_entries.extend({
             "device_id": r.device_id, "client_id": r.client_id, "plant_id": r.plant_id,
             "tag_id": r.tag_id, "tag_code": r.tag_code, "value": r.value,
             "quality": r.quality, "at": r.time.isoformat(),
-            # How far short of its throttle window two kept readings may fall
-            # (`alarm_logic.sampling_slack`) — the alarm worker's debounce.
-            "slack_s": sampling_slack(resolution.expected_interval_s,
-                                      kept_every.get(r.tag_id, 0)),
+            # The Tag's throttle window, for the alarm worker's debounce
+            # (`alarm_logic.window_shortfall`).
+            "window_s": kept_every.get(r.tag_id, 0),
         } for r in readings)
 
     async def _quarantine(

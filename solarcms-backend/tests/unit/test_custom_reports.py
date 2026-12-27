@@ -348,6 +348,20 @@ class TestSinceMidnight:
         assert result.values["last"] == [590.0, 590.0, 590.0, 590.0, 630.0, 630.0]
         assert result.refused == 1
 
+    def test_a_table_starting_inside_a_bucket_still_counts_that_buckets_step(self) -> None:
+        # A period from 10:10 read from quarter-hour buckets: the 10:00 bucket
+        # begins before the table and ends inside it, so it is in no row — and
+        # it was left out of the morning's total too.
+        buckets = self._register(
+            *self._quarters(0, 9, [1000.0, 1100.0, 1200.0, 1300.0, 1400.0, 1_000_000.0,
+                                   1_000_050.0]))
+        start = self._at(0, 10, 10)
+        rows = [start + self.QUARTER * i for i in range(2)]
+        result = self._worked_out(buckets, rows, self.QUARTER, max_rate=1000.0)
+        # 400 kWh by 10:15 (the 10:00 bucket's step included), a refused jump
+        # in the first row, then 50 more.
+        assert result.values["last"] == [400.0, 450.0]
+
     def test_the_mornings_total_is_not_carried_into_the_next_day(self) -> None:
         # Day 0 reached 590 before the table; the table is day 1's, whose first
         # row is read with nothing yet counted.

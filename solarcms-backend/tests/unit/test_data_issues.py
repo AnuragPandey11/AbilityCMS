@@ -786,9 +786,44 @@ class TestMessagesCutOff:
                    bindings=(binding(1, "PAC", "AC_ACTIVE_POWER"),
                              binding(2, "VYB", "AC_VOLTAGE_YB"))),
             PAC=198.8)
-        found = kinds(plant(inverter))
-        assert "messages_cut_off" in found
-        assert "binding_silent" not in found and "key_renamed" not in found
+        issues = find_issues(plant(inverter))
+        assert "messages_cut_off" in [i.kind for i in issues]
+        # Still listed — the key may have been dropped for good as well — but
+        # marked so the screen withholds the switch, and says why.
+        [stopped] = [i for i in issues if i.kind == "binding_silent"]
+        assert stopped.facts["arrives_cut_off"] is True
+        assert "arriving cut off" in stopped.detail
+
+    def test_a_string_topic_that_stopped_is_still_reported_beside_cut_messages(self) -> None:
+        # Emptying the list hid every stopped reading of the Device: a string
+        # topic that had really gone, and a one-click rename, with ten cut
+        # messages in a day of 2,880.
+        inverter = publishing(
+            device(2, "INVERTER_2", "INVERTER", string_count=2, cut_off_messages=10,
+                   kept_messages=2880,
+                   bindings=(binding(1, "PAC", "AC_ACTIVE_POWER"),
+                             binding(2, "I1", "PV1_CURRENT"), binding(3, "I2", "PV2_CURRENT"))),
+            PAC=198.8)
+        issues = find_issues(plant(inverter))
+        [strings] = [i for i in issues if i.kind == "strings_not_arriving"]
+        assert strings.facts["arrives_cut_off"] is True
+
+    def test_a_rename_is_still_offered_beside_cut_messages(self) -> None:
+        inverter = publishing(
+            device(2, "INVERTER_2", "INVERTER", string_count=0, cut_off_messages=40,
+                   bindings=(binding(1, "OLD_POWER", "AC_ACTIVE_POWER"),)),
+            PAC=198.8)
+        assert "key_renamed" in kinds(plant(inverter))
+
+    def test_messages_arriving_whole_leave_the_switch_as_it_was(self) -> None:
+        inverter = publishing(
+            device(2, "INVERTER_2", "INVERTER", string_count=0,
+                   bindings=(binding(1, "PAC", "AC_ACTIVE_POWER"),
+                             binding(2, "VYB", "AC_VOLTAGE_YB"))),
+            PAC=198.8)
+        [stopped] = [i for i in find_issues(plant(inverter)) if i.kind == "binding_silent"]
+        assert stopped.facts["arrives_cut_off"] is False
+        assert "arriving cut off" not in stopped.detail
 
     def test_the_same_missing_key_is_reported_when_messages_arrive_whole(self) -> None:
         inverter = publishing(
@@ -808,3 +843,16 @@ class TestMessagesCutOff:
         [issue] = [i for i in find_issues(plant(inverter)) if i.kind == "messages_cut_off"]
         assert issue.title == "INVERTER_2 sends messages that cannot be read"
         assert "how long a message can be" not in issue.detail
+
+    def test_unreadable_messages_that_stop_before_their_end_are_cut_off(self) -> None:
+        # An envelope cut inside its readings: nothing can be kept from it, so
+        # it is counted as unreadable — and it is a length limit all the same.
+        inverter = device(2, "INVERTER_2", "INVERTER", string_count=0,
+                          unreadable_messages=1800, cut_short_messages=1800,
+                          kept_messages=1800)
+        [issue] = [i for i in find_issues(plant(inverter)) if i.kind == "messages_cut_off"]
+        assert issue.title == "INVERTER_2 sends messages that arrive cut off"
+        assert "1,800 arrived without their end and with nothing that could be kept" \
+            in issue.detail
+        assert "how long a message can be" in issue.detail
+        assert "could not be read at all" not in issue.detail

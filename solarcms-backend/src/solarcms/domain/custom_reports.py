@@ -402,7 +402,10 @@ def since_midnight(
             index = _row_of(step.at, times, interval, width)
             if index is not None:
                 rows[index].append(_Point(step.since, opened, total, day))
-            elif times and step.at <= times[0]:
+            elif times and step.at < times[0] + width:
+                # Before the table: its bucket began before the first row, even
+                # where it ends after it (a period starting at 10:10 read from
+                # quarter-hour buckets). A step past the last row ends later.
                 before[day] = total
         for anomaly in integral.anomalies:
             index = _row_of(anomaly.at, times, interval, width)

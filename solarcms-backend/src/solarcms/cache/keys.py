@@ -74,10 +74,14 @@ ANALYTICS_TTL_S: Final = 60
 ALARM_STATE: Final = "alarm:state:{rule_id}:{device_id}"
 ALARM_STATE_TTL_S: Final = 3600
 
-# Last write time per (device, tag), for min_interval_s throttling. TTL slightly
-# above the longest throttle window so an expired key means "write it".
+# Last write time per (device, tag), for min_interval_s throttling. TTL above
+# the longest throttle window so an expired key means "write it" — and no
+# shorter than a current value's own life (`LIVE_DEVICE_TTL_S`), because ingest
+# reads a missing stamp as "not stored inside that time" when a cut-off message
+# decides which current values to withdraw. At 600 s a value stored 11 minutes
+# before a restart was withdrawn with 4 of its 15 minutes left.
 THROTTLE: Final = "throttle:{device_id}:{tag_id}"
-THROTTLE_TTL_S: Final = 600
+THROTTLE_TTL_S: Final = max(600, LIVE_DEVICE_TTL_S)
 
 # Last value of a cumulative counter per (device, tag), to detect a decrease.
 COUNTER: Final = "counter:{device_id}:{tag_id}"

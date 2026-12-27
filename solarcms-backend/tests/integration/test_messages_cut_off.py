@@ -143,3 +143,29 @@ class TestMessagesCutOff:
         issues = await _issues(setup)
         assert not [i for i in issues if KEPT_TEXT_KEY in json.dumps(i["facts"], default=str)
                     and i["kind"] != "messages_cut_off"]
+
+
+class TestWhatARawRowCanHold:
+    async def test_a_bare_nan_is_refused_by_postgres_and_stored_as_ingest_writes_it(
+        self,
+    ) -> None:
+        # Python reads `{"P": NaN}` and writes it back unchanged; `jsonb`
+        # refuses it, and one such row fails the whole batch it is written in.
+        from sqlalchemy.exc import DBAPIError
+
+        insert = text("""
+            INSERT INTO mqtt_raw (time, topic, seq, payload, quarantined)
+            VALUES (now(), :topic, 0, CAST(:payload AS jsonb), false)
+        """)
+        topic = f"SCMS/V1/NAN/{uuid.uuid4().hex[:8]}/DEVICE"
+        with pytest.raises(DBAPIError):
+            async with scoped_session(SecurityContext.platform(0), role=None) as s:
+                await s.execute(insert, {"topic": topic, "payload": '{"P": NaN}'})
+        async with scoped_session(SecurityContext.platform(0), role=None) as s:
+            await s.execute(insert, {
+                "topic": topic,
+                "payload": storable_json({"P": float("nan"), "Q": float("inf"), "R": 1.5})})
+            stored = (await s.execute(
+                text("SELECT payload FROM mqtt_raw WHERE topic = :topic"),
+                {"topic": topic})).scalar_one()
+        assert stored == {"P": "nan", "Q": "inf", "R": 1.5}

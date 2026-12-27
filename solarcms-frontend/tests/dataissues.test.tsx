@@ -197,6 +197,24 @@ describe("Data Issues", () => {
     await waitFor(() => expect(acks.unacknowledge).toHaveBeenCalledWith(9));
   });
 
+  it("does not offer to stop expecting a reading while messages arrive cut off", () => {
+    // The cut removes the readings at a message's end. Switching the mapping
+    // off then loses the reading for good — so the server marks the row and
+    // the switch is withheld, with the reason.
+    const stopped = (key: string, cut: boolean): DataIssue =>
+      issue({
+        key, kind: "binding_silent", category: "data_lost", device_id: 7,
+        device_code: cut ? "INVERTER_2" : "INVERTER_3", title: `${key} has stopped arriving`,
+        facts: { binding_id: 55, source_key: "VYB", tag_code: "AC_VOLTAGE_YB",
+                 arrives_cut_off: cut },
+      });
+    response = { ...baseResponse(), issues: [stopped("cut", true), stopped("whole", false)] };
+    renderScreen();
+    const rows = within(card("Mapped readings that stopped arriving"));
+    expect(rows.getAllByRole("button", { name: "Stop expecting it" })).toHaveLength(1);
+    expect(rows.getByText(/Not offered for switching off while/)).toBeInTheDocument();
+  });
+
   it("says a category is clear rather than showing nothing", () => {
     renderScreen();
     fireEvent.click(screen.getByRole("tab", { name: /Setup incomplete/ }));

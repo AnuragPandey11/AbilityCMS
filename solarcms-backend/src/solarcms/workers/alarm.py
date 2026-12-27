@@ -305,8 +305,8 @@ class AlarmWorker:
                  for r in rules}
         code_of = {r.rule_id: r.code for r in rules}
         # Absent on an entry written by an ingest worker older than the field.
-        slack = float(entry.get("slack_s") or 0.0)
-        for action in evaluate(value, quality, rules, state, now, slack):
+        window = float(entry.get("window_s") or 0.0)
+        for action in evaluate(value, quality, rules, state, now, window):
             if action.action is not Action.NO_CHANGE:
                 # Written first, and the state moved only once it is: if the
                 # write fails, the entry is retried from the state before it and

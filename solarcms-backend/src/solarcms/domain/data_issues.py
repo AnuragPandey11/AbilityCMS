@@ -222,6 +222,9 @@ class DeviceFact:
     cut_off_messages: int = 0
     unreadable_messages: int = 0
     kept_messages: int = 0
+    # Of the unreadable ones, those that simply stop before their end
+    # (`decoding.unreadable_reason`): cut off too, with nothing that could be kept.
+    cut_short_messages: int = 0
     # The latest such message's own account: where it was cut and how it ended.
     cut_off_sample: str | None = None
     cut_off_last: datetime | None = None
@@ -615,14 +618,18 @@ def _key_issues(
         if b.enabled and b.source_key not in device.recent_keys
         and b.source_key not in detached_keys
     ]
-    if _arrives_broken(device):
-        # Its messages arrive cut off: the keys at their end are missing
-        # because of that, which the one `messages_cut_off` row says. Reported
-        # as "stopped arriving" beside it, each came with "Stop expecting it" —
-        # one press that switches the mapping off, so the reading stays lost in
-        # every whole message sent at night and for good once the gateway is
-        # fixed. Nor is a missing key evidence of a rename here.
-        silent = []
+    # Its messages arrive cut off: a key at their end may be missing because of
+    # that alone. It is still reported — the same Device can also have dropped
+    # a key, or lost a string topic, for good — but never with "Stop expecting
+    # it": one press switches the mapping off, and the reading stays lost in
+    # every whole message sent at night and once the gateway is fixed.
+    cut_off = device.cut_off_messages + device.cut_short_messages \
+        >= DATA_ISSUE_CUT_OFF_MIN_MESSAGES
+    while_cut = (
+        " Its messages are arriving cut off, which removes the readings at their end: "
+        "that is the likelier cause, and it is not offered for switching off until they "
+        "arrive whole."
+    ) if cut_off else ""
     by_tag = {b.tag_code: b for b in device.bindings}
 
     # A rename is one stopped key and one new key that the alias table reads as
@@ -704,9 +711,11 @@ def _key_issues(
                     "no unattached string topic for it is publishing, so the "
                     "equipment has stopped sending them — or never had these inputs."
                 )
+                + while_cut
             ),
             device_id=device.device_id, device_code=device.code,
             facts={
+                "arrives_cut_off": cut_off,
                 "binding_ids": [b.binding_id for b in pv],
                 "keys": [b.source_key for b in pv],
                 "inputs": inputs,
@@ -724,10 +733,10 @@ def _key_issues(
                 f"{binding.tag_code} is mapped to {binding.source_key}, but the "
                 "Device's recent messages do not include it, so it has no new "
                 "values. If the equipment renamed it, map the new name; if it no "
-                "longer sends it, stop expecting it."
+                "longer sends it, stop expecting it." + while_cut
             ),
             device_id=device.device_id, device_code=device.code,
-            facts=_binding_facts(binding),
+            facts={**_binding_facts(binding), "arrives_cut_off": cut_off},
         )
 
 
@@ -753,13 +762,15 @@ def _cut_off_issues(device: DeviceFact) -> Iterable[DataIssue]:
         return
     facts = {
         "cut_off": device.cut_off_messages, "unreadable": device.unreadable_messages,
+        "cut_short": device.cut_short_messages,
         "messages": device.kept_messages, "sample": device.cut_off_sample,
         "last_at": device.cut_off_last, "topic": device.primary_topic,
     }
-    if not device.cut_off_messages:
-        # Nothing says these were cut: a message with its end that still cannot
-        # be read is malformed, and telling somebody to raise a length limit
-        # that may not exist sends them looking for the wrong fault.
+    malformed = device.unreadable_messages - device.cut_short_messages
+    if not device.cut_off_messages and not device.cut_short_messages:
+        # Every one of them has its end and still cannot be read: malformed,
+        # and telling somebody to raise a length limit that may not exist
+        # sends them looking for the wrong fault.
         yield DataIssue(
             key=f"messages_cut_off:{device.device_id}",
             kind="messages_cut_off", category="data_lost",
@@ -779,8 +790,12 @@ def _cut_off_issues(device: DeviceFact) -> Iterable[DataIssue]:
         parts.append(
             f"{device.cut_off_messages:,} arrived without their end: the readings they "
             "had finished are kept, and whatever the end carried is lost each time")
-    if device.unreadable_messages:
-        parts.append(f"{device.unreadable_messages:,} could not be read at all")
+    if device.cut_short_messages:
+        parts.append(
+            f"{device.cut_short_messages:,} arrived without their end and with nothing "
+            "that could be kept")
+    if malformed > 0:
+        parts.append(f"{malformed:,} could not be read at all")
     yield DataIssue(
         key=f"messages_cut_off:{device.device_id}",
         kind="messages_cut_off", category="data_lost",

@@ -63,6 +63,7 @@ from solarcms.domain.data_issues import (
 )
 from solarcms.domain.decoding import (
     CUT_OFF_REASON,
+    ENDS_EARLY_REASON,
     UNREADABLE_REASON,
     TopicPattern,
     normalise_payload,
@@ -84,6 +85,7 @@ class _Broken:
 
     cut_off: int = 0
     unreadable: int = 0
+    cut_short: int = 0
     kept: int = 0
     last: datetime | None = None
     sample: str | None = None
@@ -210,6 +212,7 @@ async def gather(
                 SELECT m.topic,
                        count(*) FILTER (WHERE m.reason LIKE :cut) AS cut_off,
                        count(*) FILTER (WHERE m.reason LIKE :unreadable) AS unreadable,
+                       count(*) FILTER (WHERE m.reason LIKE :cut_short) AS cut_short,
                        count(*) AS kept,
                        max(m.time) FILTER (WHERE m.reason LIKE :cut
                                               OR m.reason LIKE :unreadable) AS last_at,
@@ -222,10 +225,12 @@ async def gather(
                            secs => CAST(:window AS double precision))
                  GROUP BY m.topic
             """), {"topics": list(topics), "window": DATA_ISSUE_CUT_OFF_WINDOW_S,
-                   "cut": f"{CUT_OFF_REASON}%", "unreadable": f"{UNREADABLE_REASON}%"})).all():
+                   "cut": f"{CUT_OFF_REASON}%", "unreadable": f"{UNREADABLE_REASON}%",
+                   "cut_short": f"{ENDS_EARLY_REASON}%"})).all():
                 found = broken.setdefault(topics[row.topic], _Broken())
                 found.cut_off += int(row.cut_off or 0)
                 found.unreadable += int(row.unreadable or 0)
+                found.cut_short += int(row.cut_short or 0)
                 found.kept += int(row.kept or 0)
                 if row.last_at is not None and (found.last is None or row.last_at > found.last):
                     found.last, found.sample = row.last_at, row.sample
@@ -397,6 +402,7 @@ async def gather(
             reading_spans=tuple(spans.get(row.id, ())),
             cut_off_messages=broken[row.id].cut_off if row.id in broken else 0,
             unreadable_messages=broken[row.id].unreadable if row.id in broken else 0,
+            cut_short_messages=broken[row.id].cut_short if row.id in broken else 0,
             kept_messages=broken[row.id].kept if row.id in broken else 0,
             cut_off_sample=broken[row.id].sample if row.id in broken else None,
             cut_off_last=broken[row.id].last if row.id in broken else None,

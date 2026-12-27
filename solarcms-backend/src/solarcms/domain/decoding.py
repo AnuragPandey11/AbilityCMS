@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -249,8 +250,30 @@ _CUT_OFF_STEPS_BACK: Final = 6
 # drops it, so no screen lists it as a key the equipment sent.
 UNREADABLE_KEPT_CHARACTERS: Final = 4000
 KEPT_TEXT_KEY: Final = "_payload"
-# The reason a raw row carries when nothing of its message could be read.
+# The reason a raw row carries when nothing of its message could be read...
 UNREADABLE_REASON: Final = "undecodable payload"
+# ...and when that is because it stops before its end — an envelope cut inside
+# its `readings`, a message cut before its first reading was finished. Cut, as
+# surely as one `salvage_cut_off` could read from; only nothing could be kept.
+ENDS_EARLY_REASON: Final = f"{UNREADABLE_REASON} (ends early"
+
+
+def unreadable_reason(text: str, error: Exception) -> str:
+    """Why nothing could be read from a message, saying when it merely stops.
+
+    The parser ran out of input — its complaint is at the text's last
+    character, or it is an unterminated string — where a message was cut; an
+    error anywhere before the end is a malformed message that has its end.
+    Data Issues tells the two apart by this, because only the first is a
+    length limit.
+    """
+    position = getattr(error, "pos", None)
+    message = getattr(error, "msg", "")
+    ran_out = isinstance(position, int) and (
+        position >= len(text.rstrip()) or message.startswith("Unterminated string"))
+    if ran_out and text.strip():
+        return f"{ENDS_EARLY_REASON} at {len(text)} characters): {error}"
+    return f"{UNREADABLE_REASON}: {error}"
 
 
 def readable_text(raw: bytes) -> str:
@@ -277,7 +300,24 @@ def kept_text(raw: bytes) -> str:
 def storable_json(payload: object) -> str:
     """`payload` as JSON a `jsonb` column accepts: an escaped NUL inside a
     value (valid JSON, refused by Postgres) is written as U+FFFD."""
-    return json.dumps(payload).replace("\\u0000", "\\ufffd")
+    try:
+        text = json.dumps(payload, allow_nan=False)
+    except ValueError:
+        # A bare NaN or Infinity: Python reads and writes them, JSON has no
+        # such number and `jsonb` refuses the row — and with it the batch.
+        text = json.dumps(_finite(payload))
+    return text.replace("\\u0000", "\\ufffd")
+
+
+def _finite(value: object) -> object:
+    """`value` with every NaN and infinity written as the word it arrived as."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite(item) for item in value]
+    return value
 
 
 # What may follow the last finished reading of a message cut off at its end:
