@@ -67,6 +67,11 @@ export const KINDS: Record<string, KindInfo> = {
     explain:
       "These are mapped, but the Device's recent messages do not include them, so they have no new values.",
   },
+  messages_cut_off: {
+    label: "Messages arriving cut off",
+    explain:
+      "These Devices' messages arrive without their end, usually while generating, when the values run long. The readings a message finished are kept; what its end carried is lost each time. The limit is in the equipment's gateway and has to be raised there.",
+  },
   device_silent: {
     label: "Device stopped sending",
     explain: "Nothing has arrived from these Devices recently, while the rest of the Plant is sending.",

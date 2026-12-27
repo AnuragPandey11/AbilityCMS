@@ -24,6 +24,7 @@ code path named after them (I-1, Guardrail 2).
 from __future__ import annotations
 
 import contextlib
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -236,6 +237,98 @@ class DecodeResult:
         return self.rejection is not None
 
 
+# How a raw row says its message arrived cut off — read back by Data Issues.
+CUT_OFF_REASON: Final = "message cut off"
+# A cut inside a text value that itself holds commas needs more than one step
+# back to reach the last finished reading; past this the body is not a cut-off
+# flat message, and is quarantined whole.
+_CUT_OFF_STEPS_BACK: Final = 6
+# How much of an unreadable message is kept beside its error, and the payload
+# key it is kept under on its raw row. Never a reading: `normalise_payload`
+# drops it, so no screen lists it as a key the equipment sent.
+UNREADABLE_KEPT_CHARACTERS: Final = 4000
+KEPT_TEXT_KEY: Final = "_payload"
+# The reason a raw row carries when nothing of its message could be read.
+UNREADABLE_REASON: Final = "undecodable payload"
+
+
+def kept_text(raw: bytes) -> str:
+    """A message's bytes as text a raw row can hold.
+
+    ⚠ Never with a NUL in it: Postgres refuses one in `text` and in `jsonb`
+    alike ("\\u0000 cannot be converted to text"), and one such row fails the
+    whole batch it is written in — every Plant's readings behind one
+    unreadable message. Bytes that are not text become U+FFFD, as does NUL.
+    """
+    text = raw.decode("utf-8", errors="replace").replace("\x00", "\ufffd")
+    return text[:UNREADABLE_KEPT_CHARACTERS]
+
+
+def storable_json(payload: object) -> str:
+    """`payload` as JSON a `jsonb` column accepts: an escaped NUL inside a
+    value (valid JSON, refused by Postgres) is written as U+FFFD."""
+    return json.dumps(payload).replace("\\u0000", "\\ufffd")
+
+
+@dataclass(frozen=True, slots=True)
+class CutOffMessage:
+    """A flat message that arrived without its end: what could still be read."""
+
+    values: dict[str, object]
+    length: int
+    # What followed the last finished reading — the unfinished one, as it arrived.
+    tail: str
+
+    @property
+    def reason(self) -> str:
+        return (f"{CUT_OFF_REASON} at {self.length} characters: {len(self.values)} complete "
+                f"values kept; it ends {self.tail[:80]!r}")
+
+
+def salvage_cut_off(text: str) -> CutOffMessage | None:
+    """The readings a cut-off flat message finished sending, or None.
+
+    A gateway that builds its message in a fixed-length text field sends it
+    without its end whenever the values run long (27 Dec 2026: three Plants'
+    Inverters, cut at 255 characters, in daylight only — at night every value
+    is "0.0" and the message fits). What arrives is not JSON, and it was
+    quarantined whole: 94% of MAHAVIR's daytime Inverter messages on 26 Dec,
+    every row of a report blank for hours, with fifteen complete readings in
+    each message thrown away for the sake of the one that was cut.
+
+    ⚠ **Only a reading followed by a comma is kept.** The comma is the proof
+    its value was finished: a number cut short (`"PAC": 19` of `198.8`) is
+    valid JSON and a wrong value, so whatever follows the last comma is never
+    read, however complete it looks. ⚠ Flat bodies only — an envelope cut
+    inside its `readings` list cannot be closed by one brace and is refused,
+    as is anything that still does not parse. Nothing is inferred about the
+    values that did not arrive: their Tags simply have no reading.
+    """
+    body = text.strip()
+    if not body.startswith("{"):
+        return None
+    end = len(body)
+    for _ in range(_CUT_OFF_STEPS_BACK):
+        cut = body.rfind(",", 0, end)
+        if cut <= 0:
+            return None
+        try:
+            found = json.loads(body[:cut] + "}")
+        except json.JSONDecodeError:
+            end = cut
+            continue
+        if not isinstance(found, dict) or not found:
+            return None
+        tail = body[cut + 1:].strip()
+        # Not flat: a value that is itself a list or an object — finished, or
+        # (an envelope cut inside its `readings`) opened in what was dropped.
+        if any(isinstance(value, dict | list) for value in found.values()) \
+                or "[" in tail or "{" in tail:
+            return None
+        return CutOffMessage(found, len(text), tail)
+    return None
+
+
 def normalise_payload(payload: dict[str, object]) -> tuple[dict[str, object], str | None]:
     """Reduce either published payload shape to flat {source_key: value}.
 
@@ -258,6 +351,9 @@ def normalise_payload(payload: dict[str, object]) -> tuple[dict[str, object], st
     let a mislabelled message write into another Device's history, and nothing
     downstream could detect it.
     """
+    if KEPT_TEXT_KEY in payload:
+        # A raw row's copy of a message that could not be read — not a reading.
+        payload = {key: value for key, value in payload.items() if key != KEPT_TEXT_KEY}
     readings = payload.get("readings")
     if not isinstance(readings, list):
         return payload, None  # already flat

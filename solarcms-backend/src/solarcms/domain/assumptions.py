@@ -1618,6 +1618,13 @@ DATA_ISSUE_INTERVAL_SAMPLE: Final = 50
 # one will trip a rain gauge, which is acknowledged. ⚠ PROPOSED — it only
 # *asks*: whether a sensor is fitted is the client's to say, never inferred
 # from a reading (a cloudless week really is 0 %).
+# Messages that arrived without their end, or could not be read at all, are
+# counted over a day — the fault is the message's length, which on three
+# Plants (27 Dec 2026) only exceeded the gateway's limit in daylight, so a
+# shorter window clears the issue every evening and raises it every morning.
+# A handful in a day is line noise, not a gateway's limit.
+DATA_ISSUE_CUT_OFF_WINDOW_S: Final = 24 * 3600
+DATA_ISSUE_CUT_OFF_MIN_MESSAGES: Final = 10
 DATA_ISSUE_CONSTANT_WINDOW_S: Final = 7 * 86_400
 # Judged only once this many hours of the window held good readings — three
 # days' worth — so a Device registered yesterday is not asked about its first day.

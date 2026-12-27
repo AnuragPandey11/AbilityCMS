@@ -21,6 +21,7 @@ import pytest
 from solarcms.cache import keys
 from solarcms.config import get_settings
 from solarcms.domain.decoding import DeviceResolution, TagBinding
+from solarcms.logging import RepeatGate
 from solarcms.workers import ingest as ingest_module
 from solarcms.workers.delivery import RedeliveryFilter
 from solarcms.workers.ingest import Batch, DeviceMemory, IngestWorker
@@ -90,7 +91,7 @@ def worker(monkeypatch: pytest.MonkeyPatch) -> tuple[IngestWorker, Calls]:
     w.patterns = []
     w.stats = {k: 0 for k in ("received", "stored", "quarantined", "throttled", "unmapped",
                               "suspect_counters", "flushes", "acknowledged",
-                              "resends_skipped", "retries")}
+                              "resends_skipped", "retries", "cut_off")}
     w.heartbeat = FakeHeartbeat()  # type: ignore[assignment]
     w.heartbeat.extra["messages"] = 0
     w._mqtt = None
@@ -101,6 +102,7 @@ def worker(monkeypatch: pytest.MonkeyPatch) -> tuple[IngestWorker, Calls]:
     w._devices = {}
     w._seen = {}
     w._arrivals = {}
+    w._repeats = RepeatGate(3600)
     return w, calls
 
 
@@ -246,3 +248,63 @@ async def test_a_refused_reading_is_written_as_a_refusal_not_a_value(
     assert written["throttled_now"] == [12]
     assert w._devices[7].current == {}, "98.5 is not the efficiency now"
     assert len(w.batch.readings) == 2, "both are stored"
+
+
+# ── A message that arrives without its end (27 Dec 2026) ─────────────────────
+#
+# A gateway building its message in a 255-character text field sent it cut off
+# whenever the values ran long: in daylight, every Inverter message. It was not
+# JSON, so the whole message was quarantined — and its text thrown away.
+
+CUT_OFF = b'{"PAC": "198.8", "TE": "370091.0", "VRY": "804.0", "VYB": "80'
+
+
+async def test_a_cut_off_message_keeps_the_readings_it_finished(worker: Any) -> None:
+    w, calls = worker
+    await w.handle("scms/v1/C/P/M/INV1", CUT_OFF)
+    assert sorted((row[3], row[4]) for row in w.batch.readings) == [(10, 198.8), (11, 370091.0)]
+    [written] = calls.pipelines
+    assert written["current"] == {10: 198.8, 11: 370091.0}
+    assert w.stats["quarantined"] == 0 and w.stats["cut_off"] == 1
+
+
+async def test_its_raw_row_says_it_was_cut_and_keeps_what_arrived(worker: Any) -> None:
+    w, _calls = worker
+    await w.handle("scms/v1/C/P/M/INV1", CUT_OFF)
+    [(_at, _topic, _seq, payload, _client, device_id, quarantined, reason)] = w.batch.raw
+    assert not quarantined and device_id == 7
+    # The finished readings, and nothing of the unfinished one...
+    assert json.loads(payload) == {"PAC": "198.8", "TE": "370091.0", "VRY": "804.0"}
+    # ...which is kept, as it arrived, in the reason.
+    assert reason.startswith("message cut off at 61 characters: 3 complete values kept")
+    assert '"VYB": "80' in reason
+
+
+async def test_a_cut_off_message_with_nothing_new_to_store_is_still_recorded(
+        worker: Any) -> None:
+    w, _calls = worker
+    await w.handle("scms/v1/C/P/M/INV1", CUT_OFF)
+    w.batch.raw.clear()
+    # Seconds later, in the same clock minute: every reading is throttled.
+    await w.handle("scms/v1/C/P/M/INV1", CUT_OFF)
+    assert len(w.batch.raw) == 1 and w.batch.raw[0][7].startswith("message cut off")
+
+
+async def test_an_unreadable_message_is_quarantined_with_its_text(worker: Any) -> None:
+    w, _calls = worker
+    await w.handle("scms/v1/C/P/M/INV1", b"\x00garbage, not a message")
+    [(_at, _topic, _seq, payload, _client, _device, quarantined, reason)] = w.batch.raw
+    assert quarantined and reason.startswith("undecodable payload")
+    # Kept as it arrived — but for the NUL, which Postgres refuses in a raw
+    # row, and which would fail the whole batch it was written in.
+    assert json.loads(payload) == {"_payload": "\ufffdgarbage, not a message"}
+    assert "\\u0000" not in payload and "\x00" not in reason
+    assert w.batch.readings == []
+
+
+async def test_a_readable_message_carrying_an_escaped_nul_is_still_storable(
+        worker: Any) -> None:
+    w, _calls = worker
+    await w.handle("scms/v1/C/P/M/INV1", b'{"PAC": 10, "NOTE": "a\\u0000b"}')
+    [row] = w.batch.raw
+    assert "\\u0000" not in row[3] and json.loads(row[3])["PAC"] == 10

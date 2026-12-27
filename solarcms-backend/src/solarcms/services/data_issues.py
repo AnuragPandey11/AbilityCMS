@@ -36,6 +36,7 @@ from solarcms.cache import live
 from solarcms.domain.absence import classify_topic_liveness
 from solarcms.domain.assumptions import (
     DATA_ISSUE_CONSTANT_WINDOW_S,
+    DATA_ISSUE_CUT_OFF_WINDOW_S,
     DATA_ISSUE_FLAGGED_WINDOW_S,
     DATA_ISSUE_INTERVAL_SAMPLE,
     DATA_ISSUE_PAYLOAD_MESSAGES,
@@ -60,7 +61,13 @@ from solarcms.domain.data_issues import (
     TagHealth,
     UnregisteredTopic,
 )
-from solarcms.domain.decoding import TopicPattern, normalise_payload, parse_topic
+from solarcms.domain.decoding import (
+    CUT_OFF_REASON,
+    UNREADABLE_REASON,
+    TopicPattern,
+    normalise_payload,
+    parse_topic,
+)
 from solarcms.logging import get_logger
 from solarcms.services import scope, snapshots
 from solarcms.services.kpis import plant_pr_today
@@ -69,6 +76,17 @@ log = get_logger("data_issues")
 
 # The same look-back discovery uses, so a topic offered there is offered here.
 UNREGISTERED_WINDOW = "interval '7 days'"
+
+
+@dataclass(slots=True)
+class _Broken:
+    """One Device's messages that arrived cut off or unreadable, over a day."""
+
+    cut_off: int = 0
+    unreadable: int = 0
+    kept: int = 0
+    last: datetime | None = None
+    sample: str | None = None
 
 
 @dataclass(slots=True)
@@ -119,6 +137,7 @@ async def gather(
     peak_power: dict[int, float] = {}
     own_of: dict[str, int] = {}
     own_seen: dict[str, _OwnSeen] = {}
+    broken: dict[int, _Broken] = {}
 
     if device_ids:
         for row in (await session.execute(text("""
@@ -182,6 +201,34 @@ async def gather(
                 for key, value in flat.items():
                     # Newest first, so the first value seen is the latest.
                     keys[device_id].setdefault(key, value)
+
+        # Messages that arrived without their end, or unreadable, over a day:
+        # the fault is the message's length, which may only exceed a gateway's
+        # limit while the Plant generates. Counted off the raw rows' reasons.
+        if topics:
+            for row in (await session.execute(text("""
+                SELECT m.topic,
+                       count(*) FILTER (WHERE m.reason LIKE :cut) AS cut_off,
+                       count(*) FILTER (WHERE m.reason LIKE :unreadable) AS unreadable,
+                       count(*) AS kept,
+                       max(m.time) FILTER (WHERE m.reason LIKE :cut
+                                              OR m.reason LIKE :unreadable) AS last_at,
+                       (array_agg(m.reason ORDER BY m.time DESC)
+                            FILTER (WHERE m.reason LIKE :cut
+                                       OR m.reason LIKE :unreadable))[1] AS sample
+                  FROM mqtt_raw_v m
+                 WHERE m.topic = ANY(CAST(:topics AS text[]))
+                   AND m.time > now() - make_interval(
+                           secs => CAST(:window AS double precision))
+                 GROUP BY m.topic
+            """), {"topics": list(topics), "window": DATA_ISSUE_CUT_OFF_WINDOW_S,
+                   "cut": f"{CUT_OFF_REASON}%", "unreadable": f"{UNREADABLE_REASON}%"})).all():
+                found = broken.setdefault(topics[row.topic], _Broken())
+                found.cut_off += int(row.cut_off or 0)
+                found.unreadable += int(row.unreadable or 0)
+                found.kept += int(row.kept or 0)
+                if row.last_at is not None and (found.last is None or row.last_at > found.last):
+                    found.last, found.sample = row.last_at, row.sample
 
         # A Device registered on its own string topic (`INVERTER_1` on
         # `…/INVERTER_1_STRING`) whose own topic `…/INVERTER_1` publishes too:
@@ -348,6 +395,11 @@ async def gather(
             string_current_max=string_max.get(row.id, {}),
             peak_power_kw=peak_power.get(row.id),
             reading_spans=tuple(spans.get(row.id, ())),
+            cut_off_messages=broken[row.id].cut_off if row.id in broken else 0,
+            unreadable_messages=broken[row.id].unreadable if row.id in broken else 0,
+            kept_messages=broken[row.id].kept if row.id in broken else 0,
+            cut_off_sample=broken[row.id].sample if row.id in broken else None,
+            cut_off_last=broken[row.id].last if row.id in broken else None,
             own_topic=OwnTopicFact(
                 topic=own, messages=seen.messages, last_seen=seen.last,
                 keys=tuple(seen.keys),

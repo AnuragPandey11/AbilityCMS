@@ -20,6 +20,7 @@ from solarcms.domain.decoding import (
     coerce_value,
     decode,
     parse_topic,
+    salvage_cut_off,
 )
 
 CANONICAL = TopicPattern(
@@ -321,3 +322,53 @@ class TestPayloadShapes:
         result = decode("t", payload, resolution(binding()), NOW)
         assert len(result.readings) == 1
         assert result.readings[0].source_time is None
+
+
+class TestCutOffMessage:
+    """A flat message that arrived without its end (`salvage_cut_off`)."""
+
+    # As MAHAVIR's Inverters sent at midday on 26 Dec 2026, cut at 255 characters.
+    WHOLE = ('{"F": "50.1", "Q": "-12.4", "CE": "370091.0", "DE": "778.4", "IB": "145.9", '
+             '"IR": "145.6", "IY": "145.7", "ME": "0.0", "MT": "34.7", "UT": "12:00:21", '
+             '"PAC": "198.8", "PVI": "182.2", "PVV": "1067.4", "STS": "1", "VBR": "800.5", '
+             '"VRY": "804.0", "VYB": "802.1"}')
+
+    def test_the_real_message_cut_at_255_keeps_every_finished_reading(self) -> None:
+        assert len(self.WHOLE) > 255
+        found = salvage_cut_off(self.WHOLE[:255])
+        assert found is not None
+        assert found.length == 255
+        assert list(found.values) == ["F", "Q", "CE", "DE", "IB", "IR", "IY", "ME", "MT", "UT",
+                                      "PAC", "PVI", "PVV", "STS", "VBR", "VRY"]
+        assert found.values["PAC"] == "198.8"
+        assert found.tail == '"VYB": "802'
+        assert found.reason.startswith("message cut off at 255 characters: 16 complete values")
+
+    def test_a_number_cut_short_is_never_read(self) -> None:
+        # `"PAC": 19` is valid JSON and a wrong value: only a comma proves a
+        # value was finished.
+        found = salvage_cut_off('{"VRY": 804.0, "PAC": 19')
+        assert found is not None and found.values == {"VRY": 804.0}
+
+    def test_a_value_that_looks_finished_is_still_not_read_without_its_comma(self) -> None:
+        found = salvage_cut_off('{"VRY": "804.0", "PAC": "198.8"')
+        assert found is not None and found.values == {"VRY": "804.0"}
+
+    def test_a_cut_inside_a_key_drops_only_that_key(self) -> None:
+        found = salvage_cut_off('{"VRY": "804.0", "PAC": "198.8", "VY')
+        assert found is not None and list(found.values) == ["VRY", "PAC"]
+
+    def test_a_cut_inside_text_holding_commas_steps_back_to_a_finished_reading(self) -> None:
+        found = salvage_cut_off('{"PAC": "198.8", "NOTE": "a, b, c')
+        assert found is not None and found.values == {"PAC": "198.8"}
+
+    @pytest.mark.parametrize("text", [
+        "",
+        "not a message, at all",
+        '{"PAC"',                                            # nothing finished
+        '["PAC", "198.8", "VR',                              # not an object
+        '{"device": "INV", "readings": [{"tag": "PAC", "value": "1"}, {"tag": "VR',
+        '{"PAC": {"value": "198.8"}, "VRY": "80',             # not flat
+    ])
+    def test_anything_else_is_refused(self, text: str) -> None:
+        assert salvage_cut_off(text) is None
