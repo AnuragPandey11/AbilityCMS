@@ -34,7 +34,7 @@ import signal
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import aiomqtt
@@ -45,6 +45,7 @@ from solarcms.cache.heartbeat import Heartbeat
 from solarcms.config import Settings, get_settings
 from solarcms.db.rls import INGEST_ROLE, SecurityContext
 from solarcms.db.session import asyncpg_connect_args, dispose_engine, scoped_session
+from solarcms.domain.alarm_logic import sampling_slack
 from solarcms.domain.decoding import (
     KEPT_TEXT_KEY,
     UNREADABLE_REASON,
@@ -54,6 +55,7 @@ from solarcms.domain.decoding import (
     current_state,
     decode,
     kept_text,
+    readable_text,
     salvage_cut_off,
     storable_json,
 )
@@ -276,8 +278,7 @@ class IngestWorker:
             # What arrived is kept beside the error. It was thrown away — an
             # empty `{}` in its place — so nobody could be shown what a gateway
             # had sent, and nothing could ever be recovered from it.
-            arrived = kept_text(payload_bytes)
-            salvaged = salvage_cut_off(arrived)
+            salvaged = salvage_cut_off(readable_text(payload_bytes))
             if salvaged is None:
                 # Whose it is comes from the topic, which arrived whole
                 # (Guardrail 5) — so the Device's own Client can be shown that
@@ -285,7 +286,8 @@ class IngestWorker:
                 owner = await self._resolve(topic)
                 known = owner if isinstance(owner, DeviceResolution) else None
                 await self._quarantine(
-                    topic, {KEPT_TEXT_KEY: arrived}, now, f"{UNREADABLE_REASON}: {exc}",
+                    topic, {KEPT_TEXT_KEY: kept_text(payload_bytes)}, now,
+                    f"{UNREADABLE_REASON}: {exc}",
                     client_id=known.client_id if known else None,
                     device_id=known.device_id if known else None)
                 return
@@ -319,6 +321,14 @@ class IngestWorker:
         # let it resolve at all — but most Devices derive nothing, and a Redis
         # round-trip per message for them would be pure cost.
         standing = self._standing_values(resolution, memory) if resolution.derived else None
+        if cut_off is not None and standing is not None:
+            # A reading this message did not finish must not be filled in from
+            # the last message that did: at midday that is last night's value.
+            # MAHAVIR's cut message ends inside `VYB`; with the night's 0.0 V
+            # standing for it, the average of the three phases was stored as
+            # 534.8 V, good, every minute of daylight. A formula is worked out
+            # from this message's own values or not at all.
+            standing = {}
 
         result = decode(
             topic, payload, resolution, now,
@@ -488,6 +498,20 @@ class IngestWorker:
         # becomes the Tag's current value — for the screens, and for the
         # formulas that read standing values (`domain/decoding.current_state`).
         state = current_state(readings, unresolved or {}, resolution)
+        cleared = list(state.cleared)
+        if note is not None:
+            # A cut-off message keeps the Device's current values alive (every
+            # message renews their 15 minutes), including those of the readings
+            # it never finishes — last night's, shown as now for the whole day.
+            # Whole, the same messages were quarantined and the values lapsed.
+            # So a value nothing has refreshed inside that time is withdrawn:
+            # every Tag that still arrives is stored at least once per throttle
+            # window, well inside it.
+            fresh = now - timedelta(seconds=keys.LIVE_DEVICE_TTL_S)
+            cleared.extend(
+                tag_id for tag_id in memory.current
+                if tag_id not in state.accepted and tag_id not in cleared
+                and memory.throttle.get(tag_id, fresh) <= fresh)
         written = [r.tag_id for r in readings]
         cumulative = {b.tag_id for b in resolution.bindings.values() if b.cumulative}
         counters = {tag_id: value for tag_id, value in state.accepted.items()
@@ -496,10 +520,10 @@ class IngestWorker:
             device_id=device_id, client_id=resolution.client_id,
             plant_id=readings[0].plant_id, at=now, current=state.accepted, counters=counters,
             throttled_now=written, unmapped=unmapped,
-            rejected=state.rejected, cleared=state.cleared,
+            rejected=state.rejected, cleared=cleared,
         )
         memory.current.update(state.accepted)
-        for tag_id in (*state.rejected, *state.cleared):
+        for tag_id in (*state.rejected, *cleared):
             memory.current.pop(tag_id, None)
         memory.counters.update(counters)
         for tag_id in written:
@@ -515,10 +539,16 @@ class IngestWorker:
             False, note,
         ))
 
+        kept_every = {b.tag_id: b.min_interval_s for b in resolution.bindings.values()}
+        kept_every.update((d.tag_id, d.min_interval_s) for d in resolution.derived)
         self.batch.stream_entries.extend({
             "device_id": r.device_id, "client_id": r.client_id, "plant_id": r.plant_id,
             "tag_id": r.tag_id, "tag_code": r.tag_code, "value": r.value,
             "quality": r.quality, "at": r.time.isoformat(),
+            # How far short of its throttle window two kept readings may fall
+            # (`alarm_logic.sampling_slack`) — the alarm worker's debounce.
+            "slack_s": sampling_slack(resolution.expected_interval_s,
+                                      kept_every.get(r.tag_id, 0)),
         } for r in readings)
 
     async def _quarantine(

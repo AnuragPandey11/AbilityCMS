@@ -19,7 +19,9 @@ from solarcms.domain.decoding import (
     TopicPattern,
     coerce_value,
     decode,
+    kept_text,
     parse_topic,
+    readable_text,
     salvage_cut_off,
 )
 
@@ -372,3 +374,40 @@ class TestCutOffMessage:
     ])
     def test_anything_else_is_refused(self, text: str) -> None:
         assert salvage_cut_off(text) is None
+
+    @pytest.mark.parametrize("text", [
+        # A number written with a thousands separator: read up to its first
+        # comma this was `CE = 370`, a lifetime register stored as good.
+        '{"F": 50.1, "CE": 370,091.0, "DE": 778.4}',
+        '{"PAC": 198,8, "VRY": 804.0}',                       # a decimal comma
+        '{"F": 50.1, "CE": 370,091.0, "DE": 77',              # ...even when also cut
+        '{"A": "1", "B": "2",}',                              # a trailing comma
+        '{"A": 1, "B": 2, "C": 3, "D": nan}',                 # a bad token, with its end
+        '{"F": "50.1", "PAC": "198.8", "VYB": "802.1"}\ufffd\ufffd',   # padded, complete
+        '{"A": 1, "B": 2 "C": 3, "D": 4',                     # two readings after the comma
+    ])
+    def test_a_message_malformed_rather_than_cut_at_its_end_is_refused_whole(
+        self, text: str,
+    ) -> None:
+        # Only a message cut at its END is read: what follows the last finished
+        # reading must be one unfinished reading and nothing else.
+        assert salvage_cut_off(text) is None
+
+    @pytest.mark.parametrize(("text", "kept"), [
+        ('{"A": "1", "B": "2",', ["A", "B"]),                 # cut right after a comma
+        ('{"A": "1", "B":', ["A"]),                           # ...after a colon
+        ('{"A": "1", "B"', ["A"]),                            # ...after a whole key
+        ('{"A": "1", "B": "x\\', ["A"]),                      # ...inside an escape
+        ('{"A": 1, "B": -12.', ["A"]),                        # ...inside a bare number
+    ])
+    def test_every_place_a_message_can_be_cut(self, text: str, kept: list[str]) -> None:
+        found = salvage_cut_off(text)
+        assert found is not None and list(found.values) == kept
+
+    def test_a_long_message_is_salvaged_whole_not_up_to_what_a_raw_row_keeps(self) -> None:
+        # The 4,000-character clip is for the copy kept on an unreadable row.
+        whole = "{" + ", ".join(f'"K{n}": "{n}.5"' for n in range(600)) + "}"
+        found = salvage_cut_off(readable_text(whole[:9000].encode()))
+        assert found is not None
+        assert found.length == 9000 and len(found.values) > 400
+        assert len(kept_text(whole.encode())) == 4000

@@ -383,6 +383,10 @@ def since_midnight(
     # The Plant-local day of the last reading taken in each row; None where none was.
     read_on: list[date | None] = [None] * len(times)
     refused_size: dict[int, float] = {}
+    # What each day had reached before the table's first row: a period that
+    # starts at 10:00 still counts the morning, and a first row whose only step
+    # was refused must keep *that* total, not 0.
+    before: dict[date, float] = {}
     refused = 0
     for day, day_buckets in days.items():
         for bucket in day_buckets:
@@ -398,6 +402,8 @@ def since_midnight(
             index = _row_of(step.at, times, interval, width)
             if index is not None:
                 rows[index].append(_Point(step.since, opened, total, day))
+            elif times and step.at <= times[0]:
+                before[day] = total
         for anomaly in integral.anomalies:
             index = _row_of(anomaly.at, times, interval, width)
             if index is not None:
@@ -412,7 +418,7 @@ def since_midnight(
             values[how].append(total)
         values["change"].append(change)
 
-    totals: dict[date, float] = {}       # each day's running total, as the rows go by
+    totals: dict[date, float] = dict(before)   # each day's running total, as rows go by
     last_read: int | None = None         # the last row a reading was taken in
     held = 0
     rejected_change: set[int] = set()

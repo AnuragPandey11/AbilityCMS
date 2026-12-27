@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -252,22 +253,48 @@ KEPT_TEXT_KEY: Final = "_payload"
 UNREADABLE_REASON: Final = "undecodable payload"
 
 
-def kept_text(raw: bytes) -> str:
-    """A message's bytes as text a raw row can hold.
+def readable_text(raw: bytes) -> str:
+    """A message's bytes as text, all of it — what `salvage_cut_off` reads.
 
     ⚠ Never with a NUL in it: Postgres refuses one in `text` and in `jsonb`
     alike ("\\u0000 cannot be converted to text"), and one such row fails the
     whole batch it is written in — every Plant's readings behind one
     unreadable message. Bytes that are not text become U+FFFD, as does NUL.
     """
-    text = raw.decode("utf-8", errors="replace").replace("\x00", "\ufffd")
-    return text[:UNREADABLE_KEPT_CHARACTERS]
+    return raw.decode("utf-8", errors="replace").replace("\x00", "\ufffd")
+
+
+def kept_text(raw: bytes) -> str:
+    """As much of an unreadable message as a raw row keeps beside its error.
+
+    ⚠ For keeping only. A cut-off message is salvaged from `readable_text`,
+    the whole of it: clipped first, a long message kept only the readings in
+    its first `UNREADABLE_KEPT_CHARACTERS` and said it was cut there.
+    """
+    return readable_text(raw)[:UNREADABLE_KEPT_CHARACTERS]
 
 
 def storable_json(payload: object) -> str:
     """`payload` as JSON a `jsonb` column accepts: an escaped NUL inside a
     value (valid JSON, refused by Postgres) is written as U+FFFD."""
     return json.dumps(payload).replace("\\u0000", "\\ufffd")
+
+
+# What may follow the last finished reading of a message cut off at its end:
+# nothing, or ONE unfinished `"key": value` — a key or a text value that may
+# lack its closing quote, or a bare value (a number) that may lack its end.
+# Anything else — a second reading, a closing brace, a stray token — means the
+# message was not cut at its end but is malformed somewhere, and nothing may
+# be read from it.
+_TEXT = r'"(?:[^"\\]|\\.)*'                    # an opened text value, any length
+_UNFINISHED_MEMBER: Final = re.compile(
+    rf'''(?:
+        {_TEXT}\\?                                 # a key, cut before its closing quote
+      | {_TEXT}"\s*                                # a whole key, and no more
+      | {_TEXT}"\s*:\s*                            # ...and its colon
+      | {_TEXT}"\s*:\s*{_TEXT}(?:\\|")?           # ...and a text value, finished or not
+      | {_TEXT}"\s*:\s*[^\s",:{{}}\[\]]+           # ...or a bare value, finished or not
+    )?''', re.S | re.X)
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,10 +326,16 @@ def salvage_cut_off(text: str) -> CutOffMessage | None:
     ⚠ **Only a reading followed by a comma is kept.** The comma is the proof
     its value was finished: a number cut short (`"PAC": 19` of `198.8`) is
     valid JSON and a wrong value, so whatever follows the last comma is never
-    read, however complete it looks. ⚠ Flat bodies only — an envelope cut
-    inside its `readings` list cannot be closed by one brace and is refused,
-    as is anything that still does not parse. Nothing is inferred about the
-    values that did not arrive: their Tags simply have no reading.
+    read, however complete it looks. ⚠ **And what follows that comma must be
+    one unfinished reading and nothing else** (`_UNFINISHED_MEMBER`), or the
+    message was not cut at its end at all: `{"CE": 370,091.0, "DE": 778.4}` —
+    a number written with a thousands separator — parses up to its first comma
+    as `CE = 370`, a wrong value that was once stored as good. A message with
+    its closing brace, a trailing comma, or a bad token in the middle is
+    malformed, not cut, and is refused whole. ⚠ Flat bodies only — an envelope
+    cut inside its `readings` list is refused too. Nothing is inferred about
+    the values that did not arrive: their Tags simply have no reading, and
+    ingest lets no older value stand in for them.
     """
     body = text.strip()
     if not body.startswith("{"):
@@ -320,10 +353,11 @@ def salvage_cut_off(text: str) -> CutOffMessage | None:
         if not isinstance(found, dict) or not found:
             return None
         tail = body[cut + 1:].strip()
-        # Not flat: a value that is itself a list or an object — finished, or
-        # (an envelope cut inside its `readings`) opened in what was dropped.
-        if any(isinstance(value, dict | list) for value in found.values()) \
-                or "[" in tail or "{" in tail:
+        # Not flat: a value that is itself a list or an object.
+        if any(isinstance(value, dict | list) for value in found.values()):
+            return None
+        # Not cut at its end: what was dropped is more than one unfinished reading.
+        if _UNFINISHED_MEMBER.fullmatch(tail) is None:
             return None
         return CutOffMessage(found, len(text), tail)
     return None

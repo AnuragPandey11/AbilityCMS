@@ -68,9 +68,9 @@ export const KINDS: Record<string, KindInfo> = {
       "These are mapped, but the Device's recent messages do not include them, so they have no new values.",
   },
   messages_cut_off: {
-    label: "Messages arriving cut off",
+    label: "Messages cut off or unreadable",
     explain:
-      "These Devices' messages arrive without their end, usually while generating, when the values run long. The readings a message finished are kept; what its end carried is lost each time. The limit is in the equipment's gateway and has to be raised there.",
+      "These Devices' messages arrive without their end — usually while generating, when the values run long — or cannot be read at all. The readings a cut message finished are kept; the rest is lost each time. It is set in the equipment's gateway and has to be corrected there.",
   },
   device_silent: {
     label: "Device stopped sending",

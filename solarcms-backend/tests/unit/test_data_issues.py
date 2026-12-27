@@ -776,3 +776,35 @@ class TestMessagesCutOff:
         inverter = device(2, "INVERTER_2", "INVERTER", string_count=0,
                           unreadable_messages=400, kept_messages=400)
         assert "messages_cut_off" in kinds(plant(inverter))
+
+    def test_the_keys_a_cut_message_loses_are_not_offered_for_switching_off(self) -> None:
+        # Its messages lose VYB at their end. "VYB has stopped arriving — stop
+        # expecting it" beside this row was one press from losing VYB for good:
+        # in every whole message at night, and once the gateway is fixed.
+        inverter = publishing(
+            device(2, "INVERTER_2", "INVERTER", string_count=0, cut_off_messages=1840,
+                   bindings=(binding(1, "PAC", "AC_ACTIVE_POWER"),
+                             binding(2, "VYB", "AC_VOLTAGE_YB"))),
+            PAC=198.8)
+        found = kinds(plant(inverter))
+        assert "messages_cut_off" in found
+        assert "binding_silent" not in found and "key_renamed" not in found
+
+    def test_the_same_missing_key_is_reported_when_messages_arrive_whole(self) -> None:
+        inverter = publishing(
+            device(2, "INVERTER_2", "INVERTER", string_count=0,
+                   bindings=(binding(1, "PAC", "AC_ACTIVE_POWER"),
+                             binding(2, "VYB", "AC_VOLTAGE_YB"))),
+            PAC=198.8)
+        assert "binding_silent" in kinds(plant(inverter))
+
+    def test_messages_that_are_unreadable_but_not_cut_are_not_blamed_on_a_length_limit(
+        self,
+    ) -> None:
+        # A message with its end that still cannot be read is malformed: telling
+        # somebody to raise a limit that may not exist sends them the wrong way.
+        inverter = device(2, "INVERTER_2", "INVERTER", string_count=0,
+                          unreadable_messages=400, kept_messages=400)
+        [issue] = [i for i in find_issues(plant(inverter)) if i.kind == "messages_cut_off"]
+        assert issue.title == "INVERTER_2 sends messages that cannot be read"
+        assert "how long a message can be" not in issue.detail

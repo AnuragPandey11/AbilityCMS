@@ -7,7 +7,8 @@
  */
 
 import { render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { customTable } from "@/api/endpoints/reports";
 import type { ReportTable } from "@/api/schemas";
 import { ReportTableSchema } from "@/api/schemas";
 import { ReportPreview } from "@/dashboards/reports/ReportPreview";
@@ -78,5 +79,34 @@ describe("a rejected value in a report", () => {
     const older: Record<string, unknown> = { ...table([{ row: 1, key: "c0" }]) };
     delete older.rejected;
     expect(ReportTableSchema.parse(older).rejected).toBeUndefined();
+  });
+});
+
+describe("asking for a custom report's table", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("says this build draws the marks, or the server sends no rejected value", async () => {
+    // A build that does not say so (a tab left open across a deploy) would
+    // show a rejected value as an ordinary figure — so the server leaves it out.
+    const asked: URL[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        asked.push(new URL(String(input), "http://localhost"));
+        return new Response(JSON.stringify(table([{ row: 1, key: "c0" }])), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    await customTable({
+      plant_ids: [1],
+      series: [{ device_id: 1, tag_code: "INVERTER_EFFICIENCY" }],
+      interval_minutes: 1,
+      aggregation: "auto",
+      period: "today",
+    } as Parameters<typeof customTable>[0]);
+    expect(asked[0]!.pathname.endsWith("/reports/custom/table")).toBe(true);
+    expect(asked[0]!.searchParams.get("marks")).toBe("true");
   });
 });

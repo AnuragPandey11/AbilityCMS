@@ -209,7 +209,14 @@ export async function customTable(definition: CustomReportDefinition): Promise<R
     ReportTableSchema,
     // A read with a body (the definition is too long for a query string), and
     // the preview's query: it must not be announced as a write.
-    await request("/reports/custom/table", { method: "POST", body: definition, read: true }),
+    // `marks`: this build draws the server's `rejected` list (ReportPreview).
+    // A build that does not say so is sent no rejected value to show unmarked.
+    await request("/reports/custom/table", {
+      method: "POST",
+      body: definition,
+      read: true,
+      params: { marks: true },
+    }),
     "POST /reports/custom/table",
   );
 }

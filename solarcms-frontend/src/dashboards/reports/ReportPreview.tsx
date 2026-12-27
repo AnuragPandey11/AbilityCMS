@@ -28,8 +28,9 @@ interface PreviewRow {
 /** Beside a value that arrived and was rejected — the files' mark too. */
 export const REJECTED_MARK = "*";
 const REJECTED_TITLE =
-  "This value arrived from the equipment and was rejected as outside what the reading can be. " +
-  "It is shown as it arrived and is counted in no figure.";
+  "This row held a reading that was rejected as outside what it can be, and nothing wholly " +
+  "accepted. The figure is worked out from everything that arrived in the row, the rejected " +
+  "reading included, and is counted in no total.";
 const NONE: ReadonlySet<string> = new Set();
 
 export function ReportPreview({

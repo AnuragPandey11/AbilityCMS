@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from solarcms.domain.assumptions import (
     PLANT_START_ABOVE_KW,
     PLANT_STOP_AT_OR_BELOW_KW,
+    QUALITY_UNPARSEABLE,
     REPORT_HOLD_MULTIPLIER,
 )
 from solarcms.domain.counters import jump_rate
@@ -155,8 +156,14 @@ async def catalog(session: AsyncSession, plant_ids: list[int]) -> dict[str, Any]
 
 async def build(
     session: AsyncSession, definition: CustomReportDefinition, now: datetime,
+    *, show_rejected: bool = True,
 ) -> ReportTable:
-    """The table a custom report shows and downloads."""
+    """The table a custom report shows and downloads.
+
+    `show_rejected=False` is for a caller that cannot draw the mark — a screen
+    built before `ReportTable.rejected` existed, which would show a rejected
+    value as an ordinary figure. For it such a cell stays empty, as it was.
+    """
     device_ids = sorted({s.device_id for s in definition.series})
     devices = {
         row.id: row for row in (await session.execute(text("""
@@ -225,8 +232,12 @@ async def build(
         session, sources, devices, tags, Tier(report_plan.tier), window.start, window.end,
         times, report_plan.interval, now, several_plants=several_plants)
 
-    # The `_any` columns are every period, rejected values included: shown,
-    # marked, only in a row that has no accepted value at all.
+    # The `_any` columns are every period whose readings arrived as numbers,
+    # rejected ones included: shown, marked, only in a row with no accepted
+    # period at all. ⚠ Never a period holding an unreadable reading — what is
+    # stored for one never arrived. ⚠ A period is rejected as a whole
+    # (`worst_quality`), so on the 15-minute tier a marked figure can be worked
+    # out from accepted and rejected readings together; the note says so.
     view = f"{report_plan.tier}_v"
     read_devices = sorted({ref.device_id for ref in read_refs})
     read_tags = sorted({tags[ref.tag_code].id for ref in read_refs})
@@ -240,19 +251,22 @@ async def build(
                max(a.max_value) FILTER (WHERE good) AS max_v,
                last(a.last_value, a.bucket) FILTER (WHERE good) AS last_v,
                first(a.min_value, a.bucket) FILTER (WHERE good) AS first_v,
-               sum(a.avg_value * a.sample_count) / NULLIF(sum(a.sample_count), 0) AS avg_any,
-               min(a.min_value) AS min_any,
-               max(a.max_value) AS max_any,
-               last(a.last_value, a.bucket) AS last_any,
+               sum(a.avg_value * a.sample_count) FILTER (WHERE arrived)
+                 / NULLIF(sum(a.sample_count) FILTER (WHERE arrived), 0) AS avg_any,
+               min(a.min_value) FILTER (WHERE arrived) AS min_any,
+               max(a.max_value) FILTER (WHERE arrived) AS max_any,
+               last(a.last_value, a.bucket) FILTER (WHERE arrived) AS last_any,
                count(*) FILTER (WHERE NOT good) AS flagged
-          FROM (SELECT *, COALESCE(worst_quality, 0) = 0 AS good FROM {view}
+          FROM (SELECT *, COALESCE(worst_quality, 0) = 0 AS good,
+                       COALESCE(worst_quality, 0) < CAST(:unreadable AS integer) AS arrived
+                  FROM {view}
                  WHERE device_id = ANY(:devices) AND tag_id = ANY(:tags)
                    AND bucket >= :start AND bucket < :end) a
          GROUP BY 1, 2, 3
     """), {"interval": definition.interval_minutes, "zone": first.timezone,
            "origin": window.start, "devices": read_devices,
            "tags": read_tags, "start": window.start,
-           "end": window.end})).all() if read_refs else []
+           "end": window.end, "unreadable": QUALITY_UNPARSEABLE})).all() if read_refs else []
 
     by_series: dict[tuple[int, int], dict[datetime, Any]] = defaultdict(dict)
     flagged = 0
@@ -299,8 +313,11 @@ async def build(
             values = result.values[how] if result else [None] * len(times)
             if result is not None:
                 held += result.held
-                if how == "change":
+                if how == "change" and show_rejected:
                     marked = set(result.rejected_change)
+                elif how == "change":
+                    values = [None if row_index in result.rejected_change else value
+                              for row_index, value in enumerate(values)]
         elif how == "change":
             # The register's latest reading stands through a short gap, so the
             # row after it is handed what accrued since, and the gap reads 0 —
@@ -320,7 +337,7 @@ async def build(
                 found = series.get(moment)
                 value = _float(getattr(found, f"{how}_v")) if found is not None else None
                 last = _float(found.last_v) if found is not None else None
-                if found is not None and value is None:
+                if found is not None and value is None and show_rejected:
                     # Nothing accepted in this row: what arrived, as it arrived.
                     value = _float(getattr(found, f"{how}_any"))
                     last = _float(found.last_any)
@@ -371,10 +388,10 @@ async def build(
                            "total.")
     if rejected:
         table.notes.append(
-            f"{len(rejected):,} value(s) marked * arrived from the equipment and were rejected "
-            "as outside what that reading can be, or are a register step no Plant could make. "
-            "Each is shown as it arrived, where its row has no accepted value, and is counted "
-            "in no figure.")
+            f"{len(rejected):,} value(s) are marked *: the row held a reading that was "
+            "rejected as outside what it can be, or a register step no Plant could make, and "
+            "nothing wholly accepted. The figure is worked out from everything that arrived "
+            "in that row, the rejected reading included, and is counted in no total.")
     if held:
         table.notes.append(
             f"{held:,} value(s) repeat the reading before them: where a reading arrived less "

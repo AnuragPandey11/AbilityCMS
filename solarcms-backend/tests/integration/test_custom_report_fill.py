@@ -26,7 +26,7 @@ from sqlalchemy import text
 from solarcms.api.auth import hash_password
 from solarcms.db.rls import SecurityContext
 from solarcms.db.session import scoped_session
-from solarcms.domain.assumptions import QUALITY_OUT_OF_RANGE
+from solarcms.domain.assumptions import QUALITY_OUT_OF_RANGE, QUALITY_UNPARSEABLE
 from tests.conftest import requires_db
 from tests.integration.access import grant_admin_tabs
 
@@ -44,7 +44,12 @@ def _start() -> datetime:
     """A whole five minutes, about an hour ago — recent enough that every tier
     still reads it from the rows themselves."""
     now = datetime.now(UTC).replace(second=0, microsecond=0)
-    return now - timedelta(minutes=now.minute % 5 + 60)
+    start = now - timedelta(minutes=now.minute % 5 + 60)
+    # The Plant's clock is UTC and energy today starts again at its midnight:
+    # the half hour of readings must sit inside one day, whenever this runs.
+    if (start + timedelta(minutes=30)).date() != start.date():
+        start -= timedelta(minutes=40)
+    return start
 
 
 async def _plant() -> dict[str, Any]:
@@ -112,6 +117,11 @@ async def _plant() -> dict[str, Any]:
             rows.append({"t": at(minute, second), "d": devices["INVERTER_1"],
                          "tag": tags["INVERTER_EFFICIENCY"], "v": -1.0,
                          "q": QUALITY_OUT_OF_RANGE})
+        # ...and later one that could not be read at all: what is stored for
+        # it never arrived, and must never be shown as a value.
+        rows.append({"t": at(22, 10), "d": devices["INVERTER_1"],
+                     "tag": tags["INVERTER_EFFICIENCY"], "v": 0.0,
+                     "q": QUALITY_UNPARSEABLE})
         # The meter's lifetime register: 40 kWh, then a jump no Plant could
         # make (the gateway changed its scale), then 40 kWh more.
         for minute, value in ((1, 1000.0), (7, 1040.0), (12, 9_000_000.0), (17, 9_000_040.0)):
@@ -139,7 +149,8 @@ async def _login(email: str) -> httpx.AsyncClient:
 
 
 async def _report(setup: dict[str, Any], series: list[dict[str, Any]], interval: int,
-                  aggregation: str = "auto") -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
+                  aggregation: str = "auto", *, marks: bool = True,
+                  ) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
     """The report over the day(s) the readings are in, and its rows keyed by
     minutes after the first reading's five-minute start."""
     start: datetime = setup["start"]
@@ -150,7 +161,9 @@ async def _report(setup: dict[str, Any], series: list[dict[str, Any]], interval:
         "to_date": (start + timedelta(minutes=30)).date().isoformat(),
     }
     async with await _login(setup["email"]) as http:
-        response = await http.post("/reports/custom/table", json=body)
+        # `marks`: what a screen that draws the rejected list sends.
+        response = await http.post(
+            "/reports/custom/table", json=body, params={"marks": "true"} if marks else None)
     assert response.status_code == 200, response.text
     table = response.json()
     rows = {}
@@ -212,3 +225,32 @@ class TestNoCellLeftEmpty:
         assert [rows[m]["c0"] for m in (0, 5, 15)] == [0.0, 40.0, 40.0]
         assert rows[10]["c0"] == pytest.approx(9_000_000.0 - 1040.0)
         assert {mark["row"] for mark in table["rejected"]} == {rows[10]["_index"]}
+
+    async def test_an_unreadable_reading_is_never_shown_as_a_value(self) -> None:
+        setup = await _plant()
+        table, rows = await _report(setup, [
+            {"device_id": setup["devices"]["INVERTER_1"], "tag_code": "INVERTER_EFFICIENCY"}], 1)
+        assert rows[22]["c0"] is None
+        assert rows[22]["_index"] not in {mark["row"] for mark in table["rejected"]}
+
+    async def test_a_screen_that_cannot_draw_the_mark_is_sent_no_rejected_value(self) -> None:
+        # A tab left open across the deploy, or the backend deployed first:
+        # that screen would show -1.00 % as an ordinary figure.
+        setup = await _plant()
+        table, rows = await _report(setup, [
+            {"device_id": setup["devices"]["INVERTER_1"], "tag_code": "INVERTER_EFFICIENCY"},
+            {"device_id": setup["devices"]["INVERTER_1"], "tag_code": "AC_ACTIVE_POWER"}],
+            1, marks=False)
+        assert [rows[m]["c0"] for m in range(8)] == [None] * 8
+        assert table["rejected"] == []
+        assert not any("marked *" in note for note in table["notes"])
+        # Accepted values and their repeats are untouched.
+        assert [rows[m]["c1"] for m in range(3)] == [100.0, 101.0, 101.0]
+
+    async def test_the_refused_steps_size_is_not_sent_to_such_a_screen_either(self) -> None:
+        setup = await _plant()
+        table, rows = await _report(setup, [
+            {"device_id": setup["devices"]["SOLAR_MFM"], "tag_code": "ENERGY_EXPORT_TODAY"}],
+            5, aggregation="change", marks=False)
+        assert rows[10]["c0"] is None and table["rejected"] == []
+        assert [rows[m]["c0"] for m in (0, 5, 15)] == [0.0, 40.0, 40.0]

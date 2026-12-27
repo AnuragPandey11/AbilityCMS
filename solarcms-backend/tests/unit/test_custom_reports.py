@@ -331,6 +331,38 @@ class TestSinceMidnight:
         #                                   23:58 23:59 00:00 00:01 00:02 00:03
         assert result.values["last"] == [5.0, 5.0, None, None, None, 1.0]
 
+    def test_a_first_row_whose_step_was_refused_keeps_the_mornings_total(self) -> None:
+        # A period from 10:00: the meter made 590 kWh before it, then its
+        # register jumped at 10:00 (refused) and was next read at 10:04. The
+        # rows read 0.00 where the dashboard said 590.
+        start = self._at(0, 10)
+        morning = [CounterBucket(self._at(0, 9) + timedelta(minutes=m), v, v)
+                   for m, v in ((0, 1000.0), (30, 1300.0), (59, 1590.0))]
+        buckets = [*morning,
+                   CounterBucket(start, 15_900.0, 15_900.0),
+                   CounterBucket(start + timedelta(minutes=4), 15_940.0, 15_940.0)]
+        result = c.since_midnight(
+            buckets, self._minutes(start, 6), timedelta(minutes=1),
+            width=timedelta(minutes=1), zone=self.ZONE, now=self.LATER,
+            max_rate_per_hour=1000.0, hold=timedelta(minutes=5))
+        assert result.values["last"] == [590.0, 590.0, 590.0, 590.0, 630.0, 630.0]
+        assert result.refused == 1
+
+    def test_the_mornings_total_is_not_carried_into_the_next_day(self) -> None:
+        # Day 0 reached 590 before the table; the table is day 1's, whose first
+        # row is read with nothing yet counted.
+        day_one = self._at(1, 6)
+        buckets = [CounterBucket(self._at(0, 9), 1000.0, 1000.0),
+                   CounterBucket(self._at(0, 10), 1590.0, 1590.0),
+                   CounterBucket(day_one, 1600.0, 1600.0),
+                   CounterBucket(day_one + timedelta(minutes=1), 1604.0, 1604.0)]
+        result = c.since_midnight(
+            buckets, self._minutes(day_one, 2), timedelta(minutes=1),
+            width=timedelta(minutes=1), zone=self.ZONE, now=self.LATER,
+            max_rate_per_hour=None, hold=timedelta(minutes=5))
+        assert result.values["last"] == [0.0, 4.0]
+
+
 
 class TestHold:
     """A reading's latest value, repeated in the rows after it for a while."""

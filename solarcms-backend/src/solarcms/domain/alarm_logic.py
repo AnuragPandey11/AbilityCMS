@@ -244,14 +244,39 @@ def has_cleared(rule: AlarmRuleSpec, value: float) -> bool:
             return not is_breaching(rule, value)
 
 
+def sampling_slack(expected_interval_s: float | None, min_interval_s: float | None) -> float:
+    """How far short of its throttle window two kept readings of a Tag may fall.
+
+    A Tag is kept once per `min_interval_s` window, the windows cut on the
+    clock (`decoding.inside_throttle`): the first message of each. Two kept
+    readings are therefore a window apart *less however much later in its
+    window the first one arrived* — up to one sending interval. A Device
+    sending every 30 s is kept at 12:00:00.04 and 12:00:59.99, 59.95 s apart;
+    one sending every 29.5 s, 59 s apart. Nothing when the Tag is not
+    throttled, or the Device sends no faster than the window: every message
+    is kept then, and the gaps are the Device's own.
+    """
+    sends, keeps = float(expected_interval_s or 0.0), float(min_interval_s or 0.0)
+    return sends if 0.0 < sends < keeps else 0.0
+
+
 def evaluate(
     value: float,
     quality: int,
     rules: list[AlarmRuleSpec],
     state: dict[int, RuleState],
     now: datetime,
+    slack_s: float = 0.0,
 ) -> list[AlarmAction]:
     """Decide OPEN / CLEAR / NO_CHANGE per rule. Pure.
+
+    `slack_s` is `sampling_slack` for the reading's Tag: a breach seen at two
+    kept readings counts as held for the time between them **plus** that —
+    never on the first reading that shows it. Without it a 60 s debounce on a
+    60 s Tag, which opened at the second breaching reading when readings were
+    kept "60 s since the last", waited for the third about half the time once
+    the windows were cut on the clock (59.95 s is not 60): an over-temperature
+    Alarm on a 300 s Tag ten minutes after onset instead of five.
 
     Unparseable and out-of-range Readings are deliberately **not** evaluated: a
     sensor returning 3.29151E-41 would breach every threshold at once and bury
@@ -300,7 +325,9 @@ def evaluate(
 
         started = current.first_breach_at or now
         held_for = (now - started).total_seconds()
-        if held_for >= rule.duration_s:
+        seen_before = current.first_breach_at is not None
+        if held_for >= rule.duration_s or (
+                seen_before and held_for + slack_s >= rule.duration_s):
             actions.append(
                 AlarmAction(
                     rule.rule_id, Action.OPEN, rule.severity, value,

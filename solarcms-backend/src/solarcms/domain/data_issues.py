@@ -615,6 +615,14 @@ def _key_issues(
         if b.enabled and b.source_key not in device.recent_keys
         and b.source_key not in detached_keys
     ]
+    if _arrives_broken(device):
+        # Its messages arrive cut off: the keys at their end are missing
+        # because of that, which the one `messages_cut_off` row says. Reported
+        # as "stopped arriving" beside it, each came with "Stop expecting it" —
+        # one press that switches the mapping off, so the reading stays lost in
+        # every whole message sent at night and for good once the gateway is
+        # fixed. Nor is a missing key evidence of a rename here.
+        silent = []
     by_tag = {b.tag_code: b for b in device.bindings}
 
     # A rename is one stopped key and one new key that the alias table reads as
@@ -723,6 +731,12 @@ def _key_issues(
         )
 
 
+def _arrives_broken(device: DeviceFact) -> bool:
+    """Whether enough of its messages arrive cut off or unreadable to be named."""
+    return (device.cut_off_messages + device.unreadable_messages
+            >= DATA_ISSUE_CUT_OFF_MIN_MESSAGES)
+
+
 def _cut_off_issues(device: DeviceFact) -> Iterable[DataIssue]:
     """Messages that arrive without their end, or cannot be read at all.
 
@@ -735,8 +749,30 @@ def _cut_off_issues(device: DeviceFact) -> Iterable[DataIssue]:
     carried is lost on every message until the gateway's limit is raised.
     ⚠ Nothing here can fix it — the message is cut before it leaves the site.
     """
-    broken = device.cut_off_messages + device.unreadable_messages
-    if broken < DATA_ISSUE_CUT_OFF_MIN_MESSAGES:
+    if not _arrives_broken(device):
+        return
+    facts = {
+        "cut_off": device.cut_off_messages, "unreadable": device.unreadable_messages,
+        "messages": device.kept_messages, "sample": device.cut_off_sample,
+        "last_at": device.cut_off_last, "topic": device.primary_topic,
+    }
+    if not device.cut_off_messages:
+        # Nothing says these were cut: a message with its end that still cannot
+        # be read is malformed, and telling somebody to raise a length limit
+        # that may not exist sends them looking for the wrong fault.
+        yield DataIssue(
+            key=f"messages_cut_off:{device.device_id}",
+            kind="messages_cut_off", category="data_lost",
+            title=f"{device.code} sends messages that cannot be read",
+            detail=(
+                f"{device.unreadable_messages:,} of its messages in the last day could not "
+                "be read at all, so nothing in them was kept as a reading. What arrived is "
+                "kept beside each one; the latest is shown here. The format is set in the "
+                "equipment's gateway and has to be corrected there. Nothing in the mapping "
+                "changes it."
+            ),
+            device_id=device.device_id, device_code=device.code, facts=facts,
+        )
         return
     parts = []
     if device.cut_off_messages:
@@ -755,12 +791,7 @@ def _cut_off_issues(device: DeviceFact) -> Iterable[DataIssue]:
             "usually when the values run long while generating — so the limit has to be "
             "raised there. Nothing in the mapping changes it."
         ),
-        device_id=device.device_id, device_code=device.code,
-        facts={
-            "cut_off": device.cut_off_messages, "unreadable": device.unreadable_messages,
-            "messages": device.kept_messages, "sample": device.cut_off_sample,
-            "last_at": device.cut_off_last, "topic": device.primary_topic,
-        },
+        device_id=device.device_id, device_code=device.code, facts=facts,
     )
 
 

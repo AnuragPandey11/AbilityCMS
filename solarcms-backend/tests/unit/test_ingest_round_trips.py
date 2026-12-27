@@ -13,14 +13,14 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
 from solarcms.cache import keys
 from solarcms.config import get_settings
-from solarcms.domain.decoding import DeviceResolution, TagBinding
+from solarcms.domain.decoding import DerivedBinding, DeviceResolution, TagBinding
 from solarcms.logging import RepeatGate
 from solarcms.workers import ingest as ingest_module
 from solarcms.workers.delivery import RedeliveryFilter
@@ -308,3 +308,117 @@ async def test_a_readable_message_carrying_an_escaped_nul_is_still_storable(
     await w.handle("scms/v1/C/P/M/INV1", b'{"PAC": 10, "NOTE": "a\\u0000b"}')
     [row] = w.batch.raw
     assert "\\u0000" not in row[3] and json.loads(row[3])["PAC"] == 10
+
+
+# ── What a cut-off message must not do (the review of 27 Dec 2026) ───────────
+
+PHASES = DeviceResolution(
+    device_id=7, client_id=1, plant_id=2, expected_interval_s=30,
+    bindings={
+        "VBR": TagBinding(source_key="VBR", tag_id=1, tag_code="AC_VOLTAGE_BR"),
+        "VRY": TagBinding(source_key="VRY", tag_id=2, tag_code="AC_VOLTAGE_RY"),
+        "VYB": TagBinding(source_key="VYB", tag_id=3, tag_code="AC_VOLTAGE_YB"),
+    },
+    derived=(DerivedBinding(
+        tag_id=4, tag_code="AC_VOLTAGE_AVG",
+        expression="(AC_VOLTAGE_RY + AC_VOLTAGE_YB + AC_VOLTAGE_BR) / 3"),),
+)
+
+
+def _phases(worker: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[IngestWorker, Calls]:
+    w, calls = worker
+
+    async def cached(_topic: str) -> DeviceResolution:
+        return PHASES
+
+    monkeypatch.setattr(ingest_module, "resolve_cached", cached)
+    return w, calls
+
+
+async def test_a_cut_message_never_works_a_formula_out_from_last_nights_value(
+        worker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # MAHAVIR: the night's whole message leaves VYB = 0.0 standing; the day's
+    # message is cut inside VYB. Filled in from the night, the three-phase
+    # average was stored as 534.8 V, good, every minute of daylight.
+    w, calls = _phases(worker, monkeypatch)
+    await w.handle("t", b'{"VBR": "0.0", "VRY": "0.0", "VYB": "0.0"}')
+    w.batch.readings.clear()
+    w._devices[7].throttle.clear()        # the next clock minute
+    await w.handle("t", b'{"VBR": "800.5", "VRY": "804.0", "VYB": "80')
+    stored = {row[3]: row[4] for row in w.batch.readings}
+    assert stored == {1: 800.5, 2: 804.0}, "a formula was worked out from an older value"
+    # ...and the average the night left standing is withdrawn, not left as now.
+    assert 4 in calls.pipelines[-1]["cleared"]
+    assert 4 not in w._devices[7].current
+
+
+async def test_a_whole_message_still_works_its_formulas_out(
+        worker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    w, _calls = _phases(worker, monkeypatch)
+    await w.handle("t", b'{"VBR": "800.5", "VRY": "804.0", "VYB": "802.1"}')
+    stored = {row[3]: row[4] for row in w.batch.readings}
+    assert stored[4] == pytest.approx((800.5 + 804.0 + 802.1) / 3)
+
+
+async def test_a_cut_message_withdraws_values_nothing_has_refreshed_in_a_quarter_hour(
+        worker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Every cut message renews the Device's current values for 15 minutes,
+    # including last night's value of the reading it never finishes — which the
+    # dashboard would show as now, all day.
+    w, calls = _phases(worker, monkeypatch)
+    await w.handle("t", b'{"VBR": "0.0", "VRY": "0.0", "VYB": "0.0"}')
+    memory = w._devices[7]
+    long_ago = datetime.now(UTC) - timedelta(hours=6)
+    memory.throttle.update({1: long_ago, 2: long_ago, 3: long_ago, 4: long_ago})
+    await w.handle("t", b'{"VBR": "800.5", "VRY": "804.0", "VYB": "80')
+    assert 3 in calls.pipelines[-1]["cleared"], "last night's VYB still stands as now"
+    assert memory.current == {1: 800.5, 2: 804.0}
+
+
+async def test_a_cut_message_leaves_a_value_refreshed_minutes_ago_alone(
+        worker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A reading that arrives on another topic of the Device, or in the last
+    # whole message a few minutes back, is not stale.
+    w, calls = _phases(worker, monkeypatch)
+    await w.handle("t", b'{"VBR": "799.0", "VRY": "801.0", "VYB": "800.0"}')
+    w._devices[7].throttle.clear()
+    w._devices[7].throttle[3] = datetime.now(UTC) - timedelta(minutes=3)
+    await w.handle("t", b'{"VBR": "800.5", "VRY": "804.0", "VYB": "80')
+    assert 3 not in calls.pipelines[-1]["cleared"]
+    assert w._devices[7].current[3] == 800.0
+
+
+async def test_a_whole_message_withdraws_nothing_for_being_old(
+        worker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Unchanged for whole messages: a key that stops arriving keeps its last
+    # value, and Data Issues names it.
+    w, calls = _phases(worker, monkeypatch)
+    await w.handle("t", b'{"VBR": "0.0", "VRY": "0.0", "VYB": "0.0"}')
+    long_ago = datetime.now(UTC) - timedelta(hours=6)
+    w._devices[7].throttle.update({1: long_ago, 2: long_ago, 3: long_ago, 4: long_ago})
+    await w.handle("t", b'{"VBR": "800.5", "VRY": "804.0"}')
+    assert 3 not in calls.pipelines[-1]["cleared"]
+
+
+async def test_the_alarm_stream_is_told_how_far_short_two_kept_readings_may_fall(
+        worker: Any) -> None:
+    # RESOLUTION sends every 30 s; its Tags are unthrottled here, so no slack.
+    w, _calls = worker
+    await w.handle("scms/v1/C/P/M/INV1", message(10, 100))
+    assert {entry["slack_s"] for entry in w.batch.stream_entries} == {0.0}
+
+
+async def test_a_throttled_tags_alarm_entries_carry_one_sending_interval(
+        worker: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    throttled = DeviceResolution(
+        device_id=7, client_id=1, plant_id=2, expected_interval_s=30,
+        bindings={"PAC": TagBinding(source_key="PAC", tag_id=10, tag_code="AC_ACTIVE_POWER",
+                                    min_interval_s=60)})
+
+    async def cached(_topic: str) -> DeviceResolution:
+        return throttled
+
+    monkeypatch.setattr(ingest_module, "resolve_cached", cached)
+    w, _calls = worker
+    await w.handle("t", b'{"PAC": 10}')
+    assert [entry["slack_s"] for entry in w.batch.stream_entries] == [30.0]

@@ -807,7 +807,11 @@ while the client publishes Plant-level totals rather than per-Device Readings
 reading of every clock minute, one in every `agg_1m` bucket its Device sent anything in
 (`domain/decoding.inside_throttle`). It was "`min_interval_s` since the last reading kept", which
 against a Device sending every 49 s kept every second message: one reading per 98 s, never one a
-minute. Two readings kept may now be seconds apart across a window's edge.
+minute. Two readings kept may now be seconds apart across a window's edge — and a window apart
+*less* up to one sending interval, so the alarm engine's debounce counts a breach seen at two kept
+readings as held for the time between them plus `sampling_slack` (the Device's interval where the
+throttle drops messages, carried on each stream entry as `slack_s`), never on the first reading.
+Detection latency for `duration_s = min_interval_s` is then one window, as it was.
 
 ⚠ **Measured consequence: throttling also throttles alarm evaluation.**
 

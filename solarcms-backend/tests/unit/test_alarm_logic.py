@@ -18,6 +18,7 @@ from solarcms.domain.alarm_logic import (
     resolve_rules,
     restored_state,
     rules_for,
+    sampling_slack,
     should_escalate,
     underperforming_devices,
 )
@@ -296,3 +297,58 @@ class TestUnderperformance:
         assert underperforming_devices(
             power, 800.0, fraction=0.10, min_irradiance=400.0
         ) == []
+
+
+class TestDebounceAcrossClockCutWindows:
+    """A Tag is kept once per clock window, so two kept readings are a window
+    apart *less* however late in its window the first arrived (27 Dec 2026)."""
+
+    def test_slack_is_one_sending_interval_only_where_the_throttle_drops_messages(self) -> None:
+        assert sampling_slack(30, 60) == 30.0
+        assert sampling_slack(29.5, 300) == 29.5
+        # Every message is kept: the gaps are the Device's own.
+        assert sampling_slack(86, 60) == 0.0
+        assert sampling_slack(60, 60) == 0.0
+        assert sampling_slack(30, 0) == 0.0
+        assert sampling_slack(None, 60) == 0.0
+
+    def test_a_breach_seen_in_two_windows_59_95s_apart_opens_a_60s_debounce(self) -> None:
+        # Kept at 12:00:00.04 and 12:00:59.99. Without the slack this waited
+        # for the third reading: 120 s after onset instead of 60.
+        breaching = rule(duration_s=60)
+        first = evaluate(150.0, 0, [breaching], {}, NOW, 30.0)
+        assert first[0].action is Action.NO_CHANGE
+        state = {breaching.rule_id: first[0].next_state}
+        second = evaluate(150.0, 0, [breaching], state,
+                          NOW + timedelta(seconds=59.95), 30.0)
+        assert second[0].action is Action.OPEN
+
+    def test_without_slack_the_same_two_readings_do_not_open(self) -> None:
+        breaching = rule(duration_s=60)
+        first = evaluate(150.0, 0, [breaching], {}, NOW)
+        state = {breaching.rule_id: first[0].next_state}
+        second = evaluate(150.0, 0, [breaching], state, NOW + timedelta(seconds=59.95))
+        assert second[0].action is Action.NO_CHANGE
+
+    def test_the_slack_never_opens_on_the_first_reading_that_shows_a_breach(self) -> None:
+        # One reading is a transient until a second confirms it, whatever the slack.
+        breaching = rule(duration_s=30)
+        assert evaluate(150.0, 0, [breaching], {}, NOW, 30.0)[0].action is Action.NO_CHANGE
+
+    def test_two_readings_far_closer_than_the_debounce_still_do_not_open(self) -> None:
+        # A replayed burst: 0.2 s apart is not sixty seconds, slack or no.
+        breaching = rule(duration_s=60)
+        first = evaluate(150.0, 0, [breaching], {}, NOW, 30.0)
+        state = {breaching.rule_id: first[0].next_state}
+        second = evaluate(150.0, 0, [breaching], state, NOW + timedelta(seconds=0.2), 30.0)
+        assert second[0].action is Action.NO_CHANGE
+
+    def test_a_five_minute_debounce_on_a_five_minute_tag_opens_at_the_second_reading(
+        self,
+    ) -> None:
+        # INV_OVERTEMP: ten minutes after onset instead of five, half the time.
+        hot = rule(duration_s=300)
+        first = evaluate(150.0, 0, [hot], {}, NOW, 30.0)
+        state = {hot.rule_id: first[0].next_state}
+        second = evaluate(150.0, 0, [hot], state, NOW + timedelta(seconds=299.96), 30.0)
+        assert second[0].action is Action.OPEN
