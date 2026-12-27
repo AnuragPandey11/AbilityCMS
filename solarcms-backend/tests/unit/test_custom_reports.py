@@ -263,3 +263,165 @@ class TestSinceMidnight:
         assert result.values["min"] == [0.0]
         assert result.values["avg"] == [pytest.approx((0.0 + 10.0 + 30.0 + 60.0) / 4)]
         assert {len(v) for v in result.values.values()} == {1}
+
+
+    # ── No row left empty where something can be said (27 Dec 2026) ──────────
+
+    def _minutes(self, start: datetime, count: int) -> list[datetime]:
+        return [start + timedelta(minutes=i) for i in range(count)]
+
+    def test_a_row_whose_only_step_was_refused_keeps_the_running_total(self) -> None:
+        # ARISHT UNIT2, 24 Dec 2026: the gateway began sending the register ten
+        # times bigger at 10:14. In a 15-minute report that step is a whole row,
+        # and the row was empty — read by the client's client as lost data.
+        buckets = self._register(*self._quarters(0, 9, [1000.0, 1040.0, 1080.0, 10_900.0,
+                                                         10_940.0]))
+        rows = [self._at(0, 9) + self.QUARTER * i for i in range(5)]
+        result = self._worked_out(buckets, rows, self.QUARTER, max_rate=1000.0)
+        assert result.values["last"] == [0.0, 40.0, 80.0, 80.0, 120.0]
+        assert result.refused == 1
+
+    def test_a_refused_steps_size_is_the_rows_change_and_is_named_for_marking(self) -> None:
+        buckets = self._register(*self._quarters(0, 9, [1000.0, 1040.0, 1080.0, 10_900.0,
+                                                         10_940.0]))
+        rows = [self._at(0, 9) + self.QUARTER * i for i in range(5)]
+        result = self._worked_out(buckets, rows, self.QUARTER, max_rate=1000.0)
+        assert result.values["change"] == [0.0, 40.0, 40.0, 9_820.0, 40.0]
+        assert result.rejected_change == frozenset({3})
+        # Shown, and in no total: the day's energy does not include it.
+        assert result.values["last"][-1] == 120.0
+
+    def test_the_total_is_repeated_through_a_gap_shorter_than_the_hold(self) -> None:
+        # A meter stored every other minute: its total stands in the minute between.
+        start = self._at(0, 9)
+        buckets = [CounterBucket(start + timedelta(minutes=m), v, v)
+                   for m, v in ((0, 500.0), (2, 504.0), (4, 508.0))]
+        result = c.since_midnight(
+            buckets, self._minutes(start, 5), timedelta(minutes=1),
+            width=timedelta(minutes=1), zone=self.ZONE, now=self.LATER,
+            max_rate_per_hour=None, hold=timedelta(minutes=5))
+        assert result.values["last"] == [0.0, 0.0, 4.0, 4.0, 8.0]
+        # The gap reads nothing, and the row after it is handed what accrued.
+        assert result.values["change"] == [0.0, 0.0, 4.0, 0.0, 4.0]
+        assert result.held == 2
+
+    def test_the_total_is_not_repeated_past_the_hold(self) -> None:
+        start = self._at(0, 9)
+        buckets = [CounterBucket(start + timedelta(minutes=m), v, v)
+                   for m, v in ((0, 500.0), (1, 502.0), (9, 530.0))]
+        result = c.since_midnight(
+            buckets, self._minutes(start, 10), timedelta(minutes=1),
+            width=timedelta(minutes=1), zone=self.ZONE, now=self.LATER,
+            max_rate_per_hour=None, hold=timedelta(minutes=3))
+        assert result.values["last"] == [0.0, 2.0, 2.0, 2.0, 2.0, None, None, None, None, 30.0]
+        # A silence longer than the hold: its energy is in the day's total and
+        # in no one row.
+        assert result.values["change"][-1] is None
+        assert result.held == 3
+
+    def test_a_total_is_never_carried_across_midnight(self) -> None:
+        # 23:58 on day 0, then nothing until 00:03 on day 1.
+        late = self._at(0, 23, 58)
+        buckets = [CounterBucket(late, 900.0, 905.0),
+                   CounterBucket(self._at(1, 0, 3), 906.0, 907.0)]
+        result = c.since_midnight(
+            buckets, self._minutes(late, 6), timedelta(minutes=1),
+            width=timedelta(minutes=1), zone=self.ZONE, now=self.LATER,
+            max_rate_per_hour=None, hold=timedelta(minutes=10))
+        #                                   23:58 23:59 00:00 00:01 00:02 00:03
+        assert result.values["last"] == [5.0, 5.0, None, None, None, 1.0]
+
+    def test_a_first_row_whose_step_was_refused_keeps_the_mornings_total(self) -> None:
+        # A period from 10:00: the meter made 590 kWh before it, then its
+        # register jumped at 10:00 (refused) and was next read at 10:04. The
+        # rows read 0.00 where the dashboard said 590.
+        start = self._at(0, 10)
+        morning = [CounterBucket(self._at(0, 9) + timedelta(minutes=m), v, v)
+                   for m, v in ((0, 1000.0), (30, 1300.0), (59, 1590.0))]
+        buckets = [*morning,
+                   CounterBucket(start, 15_900.0, 15_900.0),
+                   CounterBucket(start + timedelta(minutes=4), 15_940.0, 15_940.0)]
+        result = c.since_midnight(
+            buckets, self._minutes(start, 6), timedelta(minutes=1),
+            width=timedelta(minutes=1), zone=self.ZONE, now=self.LATER,
+            max_rate_per_hour=1000.0, hold=timedelta(minutes=5))
+        assert result.values["last"] == [590.0, 590.0, 590.0, 590.0, 630.0, 630.0]
+        assert result.refused == 1
+
+    def test_a_table_starting_inside_a_bucket_still_counts_that_buckets_step(self) -> None:
+        # A period from 10:10 read from quarter-hour buckets: the 10:00 bucket
+        # begins before the table and ends inside it, so it is in no row — and
+        # it was left out of the morning's total too.
+        buckets = self._register(
+            *self._quarters(0, 9, [1000.0, 1100.0, 1200.0, 1300.0, 1400.0, 1_000_000.0,
+                                   1_000_050.0]))
+        start = self._at(0, 10, 10)
+        rows = [start + self.QUARTER * i for i in range(2)]
+        result = self._worked_out(buckets, rows, self.QUARTER, max_rate=1000.0)
+        # 400 kWh by 10:15 (the 10:00 bucket's step included), a refused jump
+        # in the first row, then 50 more.
+        assert result.values["last"] == [400.0, 450.0]
+
+    def test_the_mornings_total_is_not_carried_into_the_next_day(self) -> None:
+        # Day 0 reached 590 before the table; the table is day 1's, whose first
+        # row is read with nothing yet counted.
+        day_one = self._at(1, 6)
+        buckets = [CounterBucket(self._at(0, 9), 1000.0, 1000.0),
+                   CounterBucket(self._at(0, 10), 1590.0, 1590.0),
+                   CounterBucket(day_one, 1600.0, 1600.0),
+                   CounterBucket(day_one + timedelta(minutes=1), 1604.0, 1604.0)]
+        result = c.since_midnight(
+            buckets, self._minutes(day_one, 2), timedelta(minutes=1),
+            width=timedelta(minutes=1), zone=self.ZONE, now=self.LATER,
+            max_rate_per_hour=None, hold=timedelta(minutes=5))
+        assert result.values["last"] == [0.0, 4.0]
+
+
+
+class TestHold:
+    """A reading's latest value, repeated in the rows after it for a while."""
+
+    START = datetime(2026, 12, 27, 2, 4, tzinfo=UTC)
+
+    def _rows(self, count: int) -> list[datetime]:
+        return [self.START + timedelta(minutes=i) for i in range(count)]
+
+    def test_the_hold_is_five_times_how_often_the_reading_is_stored(self) -> None:
+        # ARISHT's Inverters send every 49 s and a reading is kept once a minute.
+        assert c.hold_limit(49, 60) == timedelta(seconds=300)
+        # A Device slower than the throttle is stored as often as it sends...
+        assert c.hold_limit(86, 60) == timedelta(seconds=430)
+        # ...and a reading kept every five minutes has a value every five.
+        assert c.hold_limit(44, 300) == timedelta(seconds=1500)
+        assert c.hold_limit(None, None) == timedelta(seconds=5)
+
+    def test_an_empty_row_takes_the_reading_before_it(self) -> None:
+        shown = [10.0, None, 12.0, None, None, 15.0]
+        values, source = c.hold_latest(shown, shown, self._rows(6), timedelta(minutes=5))
+        assert values == [10.0, 10.0, 12.0, 12.0, 12.0, 15.0]
+        assert source == [None, 0, None, 2, 2, None]
+
+    def test_past_the_limit_a_row_is_empty_again(self) -> None:
+        # A real outage must still show: the Device said nothing for six minutes.
+        shown = [10.0, None, None, None, None, None, None, 20.0]
+        values, _source = c.hold_latest(shown, shown, self._rows(8), timedelta(minutes=3))
+        assert values == [10.0, 10.0, 10.0, 10.0, None, None, None, 20.0]
+
+    def test_nothing_is_invented_before_the_first_reading(self) -> None:
+        shown = [None, None, 7.0]
+        values, source = c.hold_latest(shown, shown, self._rows(3), timedelta(minutes=5))
+        assert values == [None, None, 7.0]
+        assert source == [None, None, None]
+
+    def test_what_is_repeated_is_the_last_reading_not_the_rows_average(self) -> None:
+        # A five-minute row averaging 40 whose last reading was 55.
+        times = [self.START + timedelta(minutes=5 * i) for i in range(2)]
+        values, _source = c.hold_latest([40.0, None], [55.0, None], times, timedelta(minutes=10))
+        assert values == [40.0, 55.0]
+
+    def test_a_register_held_through_a_gap_changes_by_nothing_then_by_the_gaps_energy(
+        self,
+    ) -> None:
+        lasts, _source = c.hold_latest(
+            [100.0, None, 103.0], [100.0, None, 103.0], self._rows(3), timedelta(minutes=5))
+        assert c.changes(lasts, [99.0, None, 103.0]) == [1.0, 0.0, 3.0]

@@ -304,7 +304,9 @@ class AlarmWorker:
         state = {r.rule_id: self._state.get((r.rule_id, device_id), RuleState())
                  for r in rules}
         code_of = {r.rule_id: r.code for r in rules}
-        for action in evaluate(value, quality, rules, state, now):
+        # Absent on an entry written by an ingest worker older than the field.
+        window = float(entry.get("window_s") or 0.0)
+        for action in evaluate(value, quality, rules, state, now, window):
             if action.action is not Action.NO_CHANGE:
                 # Written first, and the state moved only once it is: if the
                 # write fails, the entry is retried from the state before it and

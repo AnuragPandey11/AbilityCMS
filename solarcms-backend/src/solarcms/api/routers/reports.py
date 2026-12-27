@@ -145,9 +145,11 @@ async def export_report_table(
 
 async def _custom_table(
     session: SessionDep, definition: CustomReportDefinition, now: datetime,
+    *, show_rejected: bool = True,
 ) -> report_tables.ReportTable:
     try:
-        return await custom_reports.build(session, definition, now)
+        return await custom_reports.build(
+            session, definition, now, show_rejected=show_rejected)
     except custom_reports.ReportRefused as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
 
@@ -165,11 +167,20 @@ async def custom_report_catalog(
 @router.post("/custom/table")
 async def custom_report_table(
     body: CustomReportDefinition, session: SessionDep,
+    marks: bool = Query(False),
     _: CurrentUser = Depends(require_permission("report.generate")),
 ) -> dict[str, Any]:
-    """A custom report's table, as JSON — the screen's preview."""
+    """A custom report's table, as JSON — the screen's preview.
+
+    `marks=true` says the caller draws the `rejected` list. Without it a
+    rejected value is left out of its cell, as before the list existed: a
+    screen built earlier (a tab left open across a deploy, the backend deployed
+    first) would otherwise show `-1.00 %` as an ordinary figure. The files are
+    rendered here and always carry the mark.
+    """
     now = datetime.now(UTC)
-    return report_tables.to_payload(await _custom_table(session, body, now), now)
+    table = await _custom_table(session, body, now, show_rejected=marks)
+    return report_tables.to_payload(table, now)
 
 
 @router.post("/custom/export")

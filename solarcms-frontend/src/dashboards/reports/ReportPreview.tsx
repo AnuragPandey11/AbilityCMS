@@ -3,8 +3,10 @@
  *
  * The server builds the table; this decides only how a cell looks
  * (`format.ts`). A missing value is "—", never 0; a figure outside what its
- * quantity can be is shown unaltered and marked (Guardrail 33); the notes say
- * how the figures were made.
+ * quantity can be is shown unaltered and marked (Guardrail 33); a value that
+ * arrived and was rejected is shown as it arrived with a "*" (the server's
+ * `rejected` list — the same mark its files carry); the notes say how the
+ * figures were made.
  */
 
 import { useMemo } from "react";
@@ -20,7 +22,16 @@ interface PreviewRow {
   index: number;
   cells: Record<string, ReportCellValue>;
   flags: Record<string, string>;
+  rejected: ReadonlySet<string>;
 }
+
+/** Beside a value that arrived and was rejected — the files' mark too. */
+export const REJECTED_MARK = "*";
+const REJECTED_TITLE =
+  "This row held a reading that was rejected as outside what it can be, and nothing wholly " +
+  "accepted. The figure is worked out from everything that arrived in the row, the rejected " +
+  "reading included, and is counted in no total.";
+const NONE: ReadonlySet<string> = new Set();
 
 export function ReportPreview({
   table,
@@ -53,7 +64,16 @@ export function ReportPreview({
     for (const flag of table.flags) {
       flags.set(flag.row, { ...(flags.get(flag.row) ?? {}), [flag.key]: flag.reason });
     }
-    return table.rows.map((cells, index) => ({ index, cells, flags: flags.get(index) ?? {} }));
+    const rejected = new Map<number, Set<string>>();
+    for (const mark of table.rejected ?? []) {
+      rejected.set(mark.row, (rejected.get(mark.row) ?? new Set<string>()).add(mark.key));
+    }
+    return table.rows.map((cells, index) => ({
+      index,
+      cells,
+      flags: flags.get(index) ?? {},
+      rejected: rejected.get(index) ?? NONE,
+    }));
   }, [table]);
 
   const columns = useMemo<Column<PreviewRow>[]>(
@@ -67,6 +87,7 @@ export function ReportPreview({
             column={column}
             value={row.cells[column.key]}
             flag={row.flags[column.key]}
+            rejected={row.rejected.has(column.key)}
             zone={zone}
           />
         ),
@@ -161,11 +182,13 @@ function ReportCell({
   column,
   value,
   flag,
+  rejected,
   zone,
 }: {
   column: ReportColumn;
   value: ReportCellValue | undefined;
   flag: string | undefined;
+  rejected: boolean;
   zone: string;
 }): JSX.Element {
   const text = formatReportCell(column, value, zone);
@@ -174,6 +197,14 @@ function ReportCell({
     return (
       <span className="whitespace-nowrap text-ink-faint" title="Nothing to read — not zero.">
         {text}
+      </span>
+    );
+  }
+  if (rejected) {
+    // Shown as it arrived, marked, and used in no figure.
+    return (
+      <span className="whitespace-nowrap text-warn tabular-nums" title={REJECTED_TITLE}>
+        {text} {REJECTED_MARK}
       </span>
     );
   }

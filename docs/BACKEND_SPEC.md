@@ -802,6 +802,19 @@ while the client publishes Plant-level totals rather than per-Device Readings
 
 ### 12.4 Intervals ⚠ ASSUMED
 
+⚠ **The throttle window is cut on the clock (27 Dec 2026).** BUILT. A Tag is stored at most once per
+`min_interval_s` window, windows starting on multiples of it since the epoch — with 60 s, the first
+reading of every clock minute, one in every `agg_1m` bucket its Device sent anything in
+(`domain/decoding.inside_throttle`). It was "`min_interval_s` since the last reading kept", which
+against a Device sending every 49 s kept every second message: one reading per 98 s, never one a
+minute. Two readings kept may now be seconds apart across a window's edge — and whole windows apart
+*less* however much later in its window the first arrived (59.97 s for 60), so the alarm engine's
+debounce counts a breach seen at two kept readings as held for the time between them plus
+`alarm_logic.window_shortfall`: the shortfall observed, only across different windows, and nothing
+at half a window or more (irregular arrival). The Tag's window travels on each stream entry as
+`window_s`. Detection latency for `duration_s = min_interval_s` is then one window, as it was, and
+a debounce shorter than the window is unchanged.
+
 ⚠ **Measured consequence: throttling also throttles alarm evaluation.**
 
 The §6.3 pipeline applies `min_interval_s` *before* publishing to the alarm

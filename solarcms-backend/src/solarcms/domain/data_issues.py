@@ -41,6 +41,7 @@ from typing import Any, Literal
 from solarcms.domain.assumptions import (
     DATA_ISSUE_CONSTANT_MIN_HOURS,
     DATA_ISSUE_CONSTANT_SPREAD,
+    DATA_ISSUE_CUT_OFF_MIN_MESSAGES,
     DATA_ISSUE_FLAGGED_SHARE,
     DATA_ISSUE_IDLE_ZERO_FRACTION,
     DATA_ISSUE_INTERVAL_FASTER,
@@ -215,6 +216,18 @@ class DeviceFact:
     peak_power_kw: float | None = None
     # Each measured Tag's spread over the constant window (`_constant_issues`).
     reading_spans: tuple[ReadingSpan, ...] = ()
+    # Over the cut-off window, on all of its topics: messages that arrived
+    # without their end (their finished readings were kept), messages nothing
+    # could be read from, and every message a raw row was kept for.
+    cut_off_messages: int = 0
+    unreadable_messages: int = 0
+    kept_messages: int = 0
+    # Of the unreadable ones, those that simply stop before their end
+    # (`decoding.unreadable_reason`): cut off too, with nothing that could be kept.
+    cut_short_messages: int = 0
+    # The latest such message's own account: where it was cut and how it ended.
+    cut_off_sample: str | None = None
+    cut_off_last: datetime | None = None
 
     @property
     def producing(self) -> bool:
@@ -589,6 +602,7 @@ def _device_issues(
         yield from _key_issues(device, plant, detached_keys)
         yield from _interval_issues(device)
         yield from _constant_issues(device)
+    yield from _cut_off_issues(device)
     yield from _rejected_issues(device)
     yield from _string_issues(device, detached_keys)
     yield from _inverter_issues(device)
@@ -604,6 +618,18 @@ def _key_issues(
         if b.enabled and b.source_key not in device.recent_keys
         and b.source_key not in detached_keys
     ]
+    # Its messages arrive cut off: a key at their end may be missing because of
+    # that alone. It is still reported — the same Device can also have dropped
+    # a key, or lost a string topic, for good — but never with "Stop expecting
+    # it": one press switches the mapping off, and the reading stays lost in
+    # every whole message sent at night and once the gateway is fixed.
+    cut_off = device.cut_off_messages + device.cut_short_messages \
+        >= DATA_ISSUE_CUT_OFF_MIN_MESSAGES
+    while_cut = (
+        " Its messages are arriving cut off, which removes the readings at their end: "
+        "that is the likelier cause, and it is not offered for switching off until they "
+        "arrive whole."
+    ) if cut_off else ""
     by_tag = {b.tag_code: b for b in device.bindings}
 
     # A rename is one stopped key and one new key that the alias table reads as
@@ -685,9 +711,11 @@ def _key_issues(
                     "no unattached string topic for it is publishing, so the "
                     "equipment has stopped sending them — or never had these inputs."
                 )
+                + while_cut
             ),
             device_id=device.device_id, device_code=device.code,
             facts={
+                "arrives_cut_off": cut_off,
                 "binding_ids": [b.binding_id for b in pv],
                 "keys": [b.source_key for b in pv],
                 "inputs": inputs,
@@ -705,11 +733,81 @@ def _key_issues(
                 f"{binding.tag_code} is mapped to {binding.source_key}, but the "
                 "Device's recent messages do not include it, so it has no new "
                 "values. If the equipment renamed it, map the new name; if it no "
-                "longer sends it, stop expecting it."
+                "longer sends it, stop expecting it." + while_cut
             ),
             device_id=device.device_id, device_code=device.code,
-            facts=_binding_facts(binding),
+            facts={**_binding_facts(binding), "arrives_cut_off": cut_off},
         )
+
+
+def _arrives_broken(device: DeviceFact) -> bool:
+    """Whether enough of its messages arrive cut off or unreadable to be named."""
+    return (device.cut_off_messages + device.unreadable_messages
+            >= DATA_ISSUE_CUT_OFF_MIN_MESSAGES)
+
+
+def _cut_off_issues(device: DeviceFact) -> Iterable[DataIssue]:
+    """Messages that arrive without their end, or cannot be read at all.
+
+    A gateway building its message in a fixed-length text field sends it cut
+    off whenever the values run long — in daylight, on three Plants, at 255
+    characters (27 Dec 2026). Every such message was quarantined whole and the
+    Device read as quiet for hours while sending every 30 seconds; nothing on
+    any screen said so. The readings a cut message finished are kept now
+    (`decoding.salvage_cut_off`), and this names the rest: what its end
+    carried is lost on every message until the gateway's limit is raised.
+    ⚠ Nothing here can fix it — the message is cut before it leaves the site.
+    """
+    if not _arrives_broken(device):
+        return
+    facts = {
+        "cut_off": device.cut_off_messages, "unreadable": device.unreadable_messages,
+        "cut_short": device.cut_short_messages,
+        "messages": device.kept_messages, "sample": device.cut_off_sample,
+        "last_at": device.cut_off_last, "topic": device.primary_topic,
+    }
+    malformed = device.unreadable_messages - device.cut_short_messages
+    if not device.cut_off_messages and not device.cut_short_messages:
+        # Every one of them has its end and still cannot be read: malformed,
+        # and telling somebody to raise a length limit that may not exist
+        # sends them looking for the wrong fault.
+        yield DataIssue(
+            key=f"messages_cut_off:{device.device_id}",
+            kind="messages_cut_off", category="data_lost",
+            title=f"{device.code} sends messages that cannot be read",
+            detail=(
+                f"{device.unreadable_messages:,} of its messages in the last day could not "
+                "be read at all, so nothing in them was kept as a reading. What arrived is "
+                "kept beside each one; the latest is shown here. The format is set in the "
+                "equipment's gateway and has to be corrected there. Nothing in the mapping "
+                "changes it."
+            ),
+            device_id=device.device_id, device_code=device.code, facts=facts,
+        )
+        return
+    parts = []
+    if device.cut_off_messages:
+        parts.append(
+            f"{device.cut_off_messages:,} arrived without their end: the readings they "
+            "had finished are kept, and whatever the end carried is lost each time")
+    if device.cut_short_messages:
+        parts.append(
+            f"{device.cut_short_messages:,} arrived without their end and with nothing "
+            "that could be kept")
+    if malformed > 0:
+        parts.append(f"{malformed:,} could not be read at all")
+    yield DataIssue(
+        key=f"messages_cut_off:{device.device_id}",
+        kind="messages_cut_off", category="data_lost",
+        title=f"{device.code} sends messages that arrive cut off",
+        detail=(
+            f"Of its messages in the last day, {'; '.join(parts)}. The equipment's gateway "
+            "is limiting how long a message can be — it is cut before it leaves the site, "
+            "usually when the values run long while generating — so the limit has to be "
+            "raised there. Nothing in the mapping changes it."
+        ),
+        device_id=device.device_id, device_code=device.code, facts=facts,
+    )
 
 
 def _constant_issues(device: DeviceFact) -> Iterable[DataIssue]:

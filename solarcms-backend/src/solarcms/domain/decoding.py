@@ -24,6 +24,9 @@ code path named after them (I-1, Guardrail 2).
 from __future__ import annotations
 
 import contextlib
+import json
+import math
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -236,6 +239,170 @@ class DecodeResult:
         return self.rejection is not None
 
 
+# How a raw row says its message arrived cut off — read back by Data Issues.
+CUT_OFF_REASON: Final = "message cut off"
+# A cut inside a text value that itself holds commas needs more than one step
+# back to reach the last finished reading; past this the body is not a cut-off
+# flat message, and is quarantined whole.
+_CUT_OFF_STEPS_BACK: Final = 6
+# How much of an unreadable message is kept beside its error, and the payload
+# key it is kept under on its raw row. Never a reading: `normalise_payload`
+# drops it, so no screen lists it as a key the equipment sent.
+UNREADABLE_KEPT_CHARACTERS: Final = 4000
+KEPT_TEXT_KEY: Final = "_payload"
+# The reason a raw row carries when nothing of its message could be read...
+UNREADABLE_REASON: Final = "undecodable payload"
+# ...and when that is because it stops before its end — an envelope cut inside
+# its `readings`, a message cut before its first reading was finished. Cut, as
+# surely as one `salvage_cut_off` could read from; only nothing could be kept.
+ENDS_EARLY_REASON: Final = f"{UNREADABLE_REASON} (ends early"
+
+
+def unreadable_reason(text: str, error: Exception) -> str:
+    """Why nothing could be read from a message, saying when it merely stops.
+
+    The parser ran out of input — its complaint is at the text's last
+    character, or it is an unterminated string — where a message was cut; an
+    error anywhere before the end is a malformed message that has its end.
+    Data Issues tells the two apart by this, because only the first is a
+    length limit.
+    """
+    position = getattr(error, "pos", None)
+    message = getattr(error, "msg", "")
+    ran_out = isinstance(position, int) and (
+        position >= len(text.rstrip()) or message.startswith("Unterminated string"))
+    if ran_out and text.strip():
+        return f"{ENDS_EARLY_REASON} at {len(text)} characters): {error}"
+    return f"{UNREADABLE_REASON}: {error}"
+
+
+def readable_text(raw: bytes) -> str:
+    """A message's bytes as text, all of it — what `salvage_cut_off` reads.
+
+    ⚠ Never with a NUL in it: Postgres refuses one in `text` and in `jsonb`
+    alike ("\\u0000 cannot be converted to text"), and one such row fails the
+    whole batch it is written in — every Plant's readings behind one
+    unreadable message. Bytes that are not text become U+FFFD, as does NUL.
+    """
+    return raw.decode("utf-8", errors="replace").replace("\x00", "\ufffd")
+
+
+def kept_text(raw: bytes) -> str:
+    """As much of an unreadable message as a raw row keeps beside its error.
+
+    ⚠ For keeping only. A cut-off message is salvaged from `readable_text`,
+    the whole of it: clipped first, a long message kept only the readings in
+    its first `UNREADABLE_KEPT_CHARACTERS` and said it was cut there.
+    """
+    return readable_text(raw)[:UNREADABLE_KEPT_CHARACTERS]
+
+
+def storable_json(payload: object) -> str:
+    """`payload` as JSON a `jsonb` column accepts: an escaped NUL inside a
+    value (valid JSON, refused by Postgres) is written as U+FFFD."""
+    try:
+        text = json.dumps(payload, allow_nan=False)
+    except ValueError:
+        # A bare NaN or Infinity: Python reads and writes them, JSON has no
+        # such number and `jsonb` refuses the row — and with it the batch.
+        text = json.dumps(_finite(payload))
+    return text.replace("\\u0000", "\\ufffd")
+
+
+def _finite(value: object) -> object:
+    """`value` with every NaN and infinity written as the word it arrived as."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite(item) for item in value]
+    return value
+
+
+# What may follow the last finished reading of a message cut off at its end:
+# nothing, or ONE unfinished `"key": value` — a key or a text value that may
+# lack its closing quote, or a bare value (a number) that may lack its end.
+# Anything else — a second reading, a closing brace, a stray token — means the
+# message was not cut at its end but is malformed somewhere, and nothing may
+# be read from it.
+_TEXT = r'"(?:[^"\\]|\\.)*'                    # an opened text value, any length
+_UNFINISHED_MEMBER: Final = re.compile(
+    rf'''(?:
+        {_TEXT}\\?                                 # a key, cut before its closing quote
+      | {_TEXT}"\s*                                # a whole key, and no more
+      | {_TEXT}"\s*:\s*                            # ...and its colon
+      | {_TEXT}"\s*:\s*{_TEXT}(?:\\|")?           # ...and a text value, finished or not
+      | {_TEXT}"\s*:\s*[^\s",:{{}}\[\]]+           # ...or a bare value, finished or not
+    )?''', re.S | re.X)
+
+
+@dataclass(frozen=True, slots=True)
+class CutOffMessage:
+    """A flat message that arrived without its end: what could still be read."""
+
+    values: dict[str, object]
+    length: int
+    # What followed the last finished reading — the unfinished one, as it arrived.
+    tail: str
+
+    @property
+    def reason(self) -> str:
+        return (f"{CUT_OFF_REASON} at {self.length} characters: {len(self.values)} complete "
+                f"values kept; it ends {self.tail[:80]!r}")
+
+
+def salvage_cut_off(text: str) -> CutOffMessage | None:
+    """The readings a cut-off flat message finished sending, or None.
+
+    A gateway that builds its message in a fixed-length text field sends it
+    without its end whenever the values run long (27 Dec 2026: three Plants'
+    Inverters, cut at 255 characters, in daylight only — at night every value
+    is "0.0" and the message fits). What arrives is not JSON, and it was
+    quarantined whole: 94% of MAHAVIR's daytime Inverter messages on 26 Dec,
+    every row of a report blank for hours, with fifteen complete readings in
+    each message thrown away for the sake of the one that was cut.
+
+    ⚠ **Only a reading followed by a comma is kept.** The comma is the proof
+    its value was finished: a number cut short (`"PAC": 19` of `198.8`) is
+    valid JSON and a wrong value, so whatever follows the last comma is never
+    read, however complete it looks. ⚠ **And what follows that comma must be
+    one unfinished reading and nothing else** (`_UNFINISHED_MEMBER`), or the
+    message was not cut at its end at all: `{"CE": 370,091.0, "DE": 778.4}` —
+    a number written with a thousands separator — parses up to its first comma
+    as `CE = 370`, a wrong value that was once stored as good. A message with
+    its closing brace, a trailing comma, or a bad token in the middle is
+    malformed, not cut, and is refused whole. ⚠ Flat bodies only — an envelope
+    cut inside its `readings` list is refused too. Nothing is inferred about
+    the values that did not arrive: their Tags simply have no reading, and
+    ingest lets no older value stand in for them.
+    """
+    body = text.strip()
+    if not body.startswith("{"):
+        return None
+    end = len(body)
+    for _ in range(_CUT_OFF_STEPS_BACK):
+        cut = body.rfind(",", 0, end)
+        if cut <= 0:
+            return None
+        try:
+            found = json.loads(body[:cut] + "}")
+        except json.JSONDecodeError:
+            end = cut
+            continue
+        if not isinstance(found, dict) or not found:
+            return None
+        tail = body[cut + 1:].strip()
+        # Not flat: a value that is itself a list or an object.
+        if any(isinstance(value, dict | list) for value in found.values()):
+            return None
+        # Not cut at its end: what was dropped is more than one unfinished reading.
+        if _UNFINISHED_MEMBER.fullmatch(tail) is None:
+            return None
+        return CutOffMessage(found, len(text), tail)
+    return None
+
+
 def normalise_payload(payload: dict[str, object]) -> tuple[dict[str, object], str | None]:
     """Reduce either published payload shape to flat {source_key: value}.
 
@@ -258,6 +425,9 @@ def normalise_payload(payload: dict[str, object]) -> tuple[dict[str, object], st
     let a mislabelled message write into another Device's history, and nothing
     downstream could detect it.
     """
+    if KEPT_TEXT_KEY in payload:
+        # A raw row's copy of a message that could not be read — not a reading.
+        payload = {key: value for key, value in payload.items() if key != KEPT_TEXT_KEY}
     readings = payload.get("readings")
     if not isinstance(readings, list):
         return payload, None  # already flat
@@ -342,6 +512,31 @@ def classify_quality(
     return QUALITY_GOOD
 
 
+def inside_throttle(written_at: datetime | None, now: datetime, min_interval_s: int) -> bool:
+    """Whether a Tag already has its reading for the storage window `now` is in.
+
+    A Tag is stored at most once per `min_interval_s`, and the windows are cut
+    on the clock: with 60 s, the **first reading of every clock minute** is
+    kept. It was "60 s since the last one kept", which on a Device sending
+    every 49 s kept every *second* message — one reading per 98 s, never one a
+    minute — so a third of the rows of a one-minute report were empty and every
+    coverage figure, which expects one reading per `min_interval_s`, read ~60%
+    on a Plant that was sending everything (ARISHT, 27 Dec 2026). The bound on
+    what is stored is unchanged: one row per Tag per window. Windows are cut on
+    the epoch, as the aggregate tiers' buckets are, so a 60 s Tag has one
+    reading in every one-minute bucket its Device sent anything in.
+
+    ⚠ A Device slower than the window still leaves windows empty — nothing was
+    sent in them — and two readings may now be seconds apart across a window's
+    edge, where they were always `min_interval_s` apart.
+    """
+    if min_interval_s <= 0 or written_at is None:
+        return False
+    if now < written_at:
+        return True
+    return written_at.timestamp() // min_interval_s == now.timestamp() // min_interval_s
+
+
 def decode(
     topic: str,
     payload: dict[str, object],
@@ -395,12 +590,7 @@ def decode(
 
         # Throttle before doing any further work. A Tag's min_interval_s is the
         # deliberate write rate; the broker may publish far faster.
-        written_at = last_written.get(binding.tag_id)
-        if (
-            binding.min_interval_s > 0
-            and written_at is not None
-            and (now - written_at) < timedelta(seconds=binding.min_interval_s)
-        ):
+        if inside_throttle(last_written.get(binding.tag_id), now, binding.min_interval_s):
             result.throttled_keys.append(source_key)
             continue
 
@@ -569,12 +759,7 @@ def derive(
         # received one is. Without this, a broker publishing every 2.8s would
         # produce a derived row per formula per message — the throttle a Device's
         # own Tags observe, silently bypassed by the values we add ourselves.
-        written_at = written_at_by_tag.get(spec.tag_id)
-        if (
-            spec.min_interval_s > 0
-            and written_at is not None
-            and (now - written_at) < timedelta(seconds=spec.min_interval_s)
-        ):
+        if inside_throttle(written_at_by_tag.get(spec.tag_id), now, spec.min_interval_s):
             continue
         # Range checking applies to a computed value exactly as it does to a
         # received one. A DC POWER of 40,000 kW from a 3% efficiency reading is

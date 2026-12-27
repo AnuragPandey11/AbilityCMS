@@ -46,11 +46,17 @@ from solarcms.config import Settings, get_settings
 from solarcms.db.rls import INGEST_ROLE, SecurityContext
 from solarcms.db.session import asyncpg_connect_args, dispose_engine, scoped_session
 from solarcms.domain.decoding import (
+    KEPT_TEXT_KEY,
     DecodedReading,
     DeviceResolution,
     TopicPattern,
     current_state,
     decode,
+    kept_text,
+    readable_text,
+    salvage_cut_off,
+    storable_json,
+    unreadable_reason,
 )
 from solarcms.logging import RepeatGate, configure_logging, get_logger
 from solarcms.workers.delivery import PendingAck, RedeliveryFilter, fingerprint
@@ -184,7 +190,8 @@ class IngestWorker:
         self._seq = 0
         self.stats = {"received": 0, "stored": 0, "quarantined": 0, "throttled": 0,
                       "unmapped": 0, "suspect_counters": 0, "flushes": 0,
-                      "acknowledged": 0, "resends_skipped": 0, "retries": 0}
+                      "acknowledged": 0, "resends_skipped": 0, "retries": 0,
+                      "cut_off": 0}
         # The connection acknowledgements are sent on, and which one it is: a
         # message id is only meaningful on the connection that delivered it.
         self._mqtt: Any = None
@@ -261,13 +268,35 @@ class IngestWorker:
         self.heartbeat.extra["messages"] += 1
         self._seq = (self._seq + 1) % 1_000_000
 
+        # Set when the message arrived without its end and its finished
+        # readings were kept (`salvage_cut_off`): written on its raw row.
+        cut_off: str | None = None
         try:
             payload = json.loads(payload_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            await self._quarantine(topic, {}, now, f"undecodable payload: {exc}")
-            return
+            # What arrived is kept beside the error. It was thrown away — an
+            # empty `{}` in its place — so nobody could be shown what a gateway
+            # had sent, and nothing could ever be recovered from it.
+            arrived = readable_text(payload_bytes)
+            salvaged = salvage_cut_off(arrived)
+            if salvaged is None:
+                # Whose it is comes from the topic, which arrived whole
+                # (Guardrail 5) — so the Device's own Client can be shown that
+                # its equipment is sending something unreadable.
+                owner = await self._resolve(topic)
+                known = owner if isinstance(owner, DeviceResolution) else None
+                await self._quarantine(
+                    topic, {KEPT_TEXT_KEY: kept_text(payload_bytes)}, now,
+                    unreadable_reason(arrived, exc),
+                    client_id=known.client_id if known else None,
+                    device_id=known.device_id if known else None)
+                return
+            payload, cut_off = salvaged.values, salvaged.reason
+            self.stats["cut_off"] += 1
         if not isinstance(payload, dict):
-            await self._quarantine(topic, {}, now, "payload is not a JSON object")
+            await self._quarantine(
+                topic, {KEPT_TEXT_KEY: kept_text(payload_bytes)}, now,
+                "payload is not a JSON object")
             return
 
         resolution = await self._resolve(topic)
@@ -292,6 +321,20 @@ class IngestWorker:
         # let it resolve at all — but most Devices derive nothing, and a Redis
         # round-trip per message for them would be pure cost.
         standing = self._standing_values(resolution, memory) if resolution.derived else None
+        if cut_off is not None and standing is not None:
+            # A reading this message did not finish must not be filled in from
+            # the last message that did: at midday that is last night's value.
+            # MAHAVIR's cut message ends inside `VYB`; with the night's 0.0 V
+            # standing for it, the average of the three phases was stored as
+            # 534.8 V, good, every minute of daylight. So only the readings
+            # this message carried keep their standing value — which is theirs
+            # from this same throttle window, where `decode` passes them over
+            # as already kept — and a formula needing any other is not worked
+            # out. ⚠ Not emptied: that left a formula uncomputed, and withdrew
+            # it, on a message that carried every input whole.
+            carried = {binding.tag_code for key, binding in resolution.bindings.items()
+                       if key in payload}
+            standing = {code: value for code, value in standing.items() if code in carried}
 
         result = decode(
             topic, payload, resolution, now,
@@ -332,7 +375,7 @@ class IngestWorker:
 
         await self._accept(topic, payload, now, result.readings, resolution, memory,
                            unmapped=list(result.unmapped_keys),
-                           unresolved=result.unresolved_derived)
+                           unresolved=result.unresolved_derived, note=cut_off)
 
     async def _resolve(self, topic: str) -> DeviceResolution | ResolutionFailure:
         """Memory, then Redis, then Postgres — opening a session only for the last.
@@ -430,6 +473,7 @@ class IngestWorker:
         readings: list[DecodedReading], resolution: DeviceResolution,
         memory: DeviceMemory, *, unmapped: list[str],
         unresolved: dict[int, str | None] | None = None,
+        note: str | None = None,
     ) -> None:
         device_id = resolution.device_id
         # Heard is not stored. Recorded before the early return below: when
@@ -441,6 +485,13 @@ class IngestWorker:
         if not readings:
             if unmapped:
                 await live.record_unmapped_keys(device_id, unmapped)
+            if note is not None:
+                # Nothing to store, but a cut-off message is still recorded:
+                # its raw row is the only evidence of what the gateway sent.
+                self.batch.raw.append((
+                    now, topic, self._seq, storable_json(payload), resolution.client_id,
+                    device_id, False, note,
+                ))
             return
 
         # Redis first — one pipeline for everything this message changes —
@@ -453,6 +504,29 @@ class IngestWorker:
         # becomes the Tag's current value — for the screens, and for the
         # formulas that read standing values (`domain/decoding.current_state`).
         state = current_state(readings, unresolved or {}, resolution)
+        kept_every = {b.tag_id: b.min_interval_s for b in resolution.bindings.values()}
+        kept_every.update((d.tag_id, d.min_interval_s) for d in resolution.derived)
+        cleared = list(state.cleared)
+        if note is not None:
+            # A cut-off message keeps the Device's current values alive (every
+            # message renews their 15 minutes), including those of the readings
+            # it never finishes — last night's, shown as now for the whole day.
+            # Whole, the same messages were quarantined and the values lapsed.
+            # So a value nothing has refreshed inside that time is withdrawn:
+            # every Tag that still arrives is stored once per throttle window.
+            # ⚠ Its last store is the stamp in `memory.throttle`, which Redis
+            # keeps as long as the value itself (`THROTTLE_TTL_S`), so a
+            # missing stamp is an old one — except for a Tag kept so rarely
+            # that two of its windows outlast it, which is never judged.
+            life = keys.LIVE_DEVICE_TTL_S
+            for tag_id in memory.current:
+                if tag_id in state.accepted or tag_id in state.rejected or tag_id in cleared:
+                    continue
+                if 2 * kept_every.get(tag_id, 0) > life:
+                    continue
+                stamp = memory.throttle.get(tag_id)
+                if stamp is None or (now - stamp).total_seconds() > life:
+                    cleared.append(tag_id)
         written = [r.tag_id for r in readings]
         cumulative = {b.tag_id for b in resolution.bindings.values() if b.cumulative}
         counters = {tag_id: value for tag_id, value in state.accepted.items()
@@ -461,10 +535,10 @@ class IngestWorker:
             device_id=device_id, client_id=resolution.client_id,
             plant_id=readings[0].plant_id, at=now, current=state.accepted, counters=counters,
             throttled_now=written, unmapped=unmapped,
-            rejected=state.rejected, cleared=state.cleared,
+            rejected=state.rejected, cleared=cleared,
         )
         memory.current.update(state.accepted)
-        for tag_id in (*state.rejected, *state.cleared):
+        for tag_id in (*state.rejected, *cleared):
             memory.current.pop(tag_id, None)
         memory.counters.update(counters)
         for tag_id in written:
@@ -476,14 +550,17 @@ class IngestWorker:
                 reading.value, reading.quality, reading.source_time,
             ))
         self.batch.raw.append((
-            now, topic, self._seq, json.dumps(payload), resolution.client_id, device_id,
-            False, None,
+            now, topic, self._seq, storable_json(payload), resolution.client_id, device_id,
+            False, note,
         ))
 
         self.batch.stream_entries.extend({
             "device_id": r.device_id, "client_id": r.client_id, "plant_id": r.plant_id,
             "tag_id": r.tag_id, "tag_code": r.tag_code, "value": r.value,
             "quality": r.quality, "at": r.time.isoformat(),
+            # The Tag's throttle window, for the alarm worker's debounce
+            # (`alarm_logic.window_shortfall`).
+            "window_s": kept_every.get(r.tag_id, 0),
         } for r in readings)
 
     async def _quarantine(
@@ -495,7 +572,8 @@ class IngestWorker:
         if held is not None:
             log.warning("quarantined", topic=topic, reason=reason, repeats_held_back=held)
         self.batch.raw.append((
-            now, topic, self._seq, json.dumps(payload), client_id, device_id, True, reason,
+            now, topic, self._seq, storable_json(payload), client_id, device_id, True,
+            reason.replace("\x00", "\ufffd"),
         ))
 
     # ── flushing ────────────────────────────────────────────────────────────
@@ -734,7 +812,7 @@ class IngestWorker:
                               topic=topic, error=repr(exc))
                     self.heartbeat.failed(exc)
                     await self._quarantine(
-                        topic, {"_payload": payload.decode("utf-8", errors="replace")},
+                        topic, {KEPT_TEXT_KEY: kept_text(payload)},
                         datetime.now(UTC), f"processing error: {type(exc).__name__}: {exc}",
                     )
                     return

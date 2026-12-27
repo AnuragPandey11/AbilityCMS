@@ -1369,6 +1369,10 @@ export const ReportTableSchema = z.object({
   // A figure shown unaltered but outside what its quantity can physically be
   // (Guardrail 33): the cell is marked and the reason travels with it.
   flags: z.array(z.object({ row: z.number(), key: z.string(), reason: z.string() })),
+  // A value that arrived and was rejected, shown as it arrived because its row
+  // has nothing accepted (custom reports). Marked on screen and in every file.
+  // Optional, so a server built before the field still parses.
+  rejected: z.array(z.object({ row: z.number(), key: z.string() })).optional(),
   notes: z.array(z.string()),
   truncated: z.boolean(),
   generated_at: z.string(),

@@ -244,14 +244,55 @@ def has_cleared(rule: AlarmRuleSpec, value: float) -> bool:
             return not is_breaching(rule, value)
 
 
+def window_shortfall(first: datetime, now: datetime, window_s: float) -> float:
+    """How far short of whole throttle windows two kept readings of a Tag fall.
+
+    A Tag is kept once per `window_s` (`decoding.inside_throttle`): the first
+    message of each clock-cut window. Two kept readings are therefore whole
+    windows apart *less however much later in its window the first arrived*:
+    kept at 12:00:00.04 and 12:01:00.01 they are 59.97 s apart, and from a
+    Device sending every 49 s, at 12:01:45 and 12:02:34, 49 s. That difference
+    is what this returns — and only that:
+
+    * nothing unless the two are in **different windows** and the first sat
+      later in its window than the second sits in its own;
+    * nothing at **half a window or more**. A Device sending steadily cannot
+      fall that far short (the shortfall is the window's remainder over its
+      interval, always under half the window), so more means the readings
+      arrived irregularly — 12:00:58 and 12:01:02 are four seconds apart, not
+      a minute — and they are judged by the clock alone;
+    * nothing for an unthrottled Tag, where every message is kept.
+
+    ⚠ It needs no sending interval: the allowance was once one registered
+    interval whole, which made a 30 s debounce on a 60 s Tag no debounce at all
+    (any second breaching reading opened, 4 s apart or the same one twice),
+    and was nothing where a Device's registered interval was stale.
+    """
+    if window_s <= 0:
+        return 0.0
+    if now.timestamp() // window_s <= first.timestamp() // window_s:
+        return 0.0
+    late = first.timestamp() % window_s - now.timestamp() % window_s
+    return late if 0.0 < late < window_s / 2 else 0.0
+
+
 def evaluate(
     value: float,
     quality: int,
     rules: list[AlarmRuleSpec],
     state: dict[int, RuleState],
     now: datetime,
+    window_s: float = 0.0,
 ) -> list[AlarmAction]:
     """Decide OPEN / CLEAR / NO_CHANGE per rule. Pure.
+
+    `window_s` is the reading's Tag's throttle window. A breach seen at two
+    kept readings counts as held for the time between them plus
+    `window_shortfall` — whole windows, where the clock-cut throttle left them
+    a little under. Without it a 60 s debounce on a 60 s Tag, which opened at
+    the second breaching reading when readings were kept "60 s since the
+    last", waited for the third about half the time (59.97 s is not 60): an
+    over-temperature Alarm on a 300 s Tag ten minutes after onset, not five.
 
     Unparseable and out-of-range Readings are deliberately **not** evaluated: a
     sensor returning 3.29151E-41 would breach every threshold at once and bury
@@ -300,7 +341,10 @@ def evaluate(
 
         started = current.first_breach_at or now
         held_for = (now - started).total_seconds()
-        if held_for >= rule.duration_s:
+        if current.first_breach_at is not None:
+            # A millionth for the float arithmetic: 59.97 + 0.03 must be 60.
+            held_for += window_shortfall(started, now, window_s)
+        if held_for + 1e-6 >= rule.duration_s:
             actions.append(
                 AlarmAction(
                     rule.rule_id, Action.OPEN, rule.severity, value,

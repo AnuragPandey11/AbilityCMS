@@ -35,6 +35,15 @@ refused (`MAX_OPERATING_INTERVAL_MINUTES`).
 Plant's midnight, the dashboard's own `counter_today` rule
 (`since_midnight`).
 
+**No cell is left empty where something can be said** (27 Dec 2026, the user's
+decision). Three things fill a row no accepted reading fell in, in this order:
+a value that arrived and was **rejected** is shown as it arrived, marked, and
+used in no figure; failing that the reading's **latest value is repeated**
+(`hold_latest`) for up to `REPORT_HOLD_MULTIPLIER` times how often it is
+stored (`hold_limit`); and a meter's energy today keeps its **running total**
+through a row whose only step was refused. Past the hold a cell is empty
+again — a Device silent that long was not measured.
+
 Pure (Guardrail 9).
 """
 
@@ -47,6 +56,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
+from solarcms.domain.assumptions import REPORT_HOLD_MULTIPLIER
 from solarcms.domain.counters import CounterBucket, integrate_counter, samples_from_buckets
 from solarcms.domain.slots import METER_TYPES
 
@@ -147,6 +157,51 @@ def changes(lasts: Sequence[float | None], firsts: Sequence[float | None]) -> li
             out.append(step if step >= 0 else None)
         previous = last
     return out
+
+
+def hold_limit(expected_interval_s: float | None, min_interval_s: float | None) -> timedelta:
+    """How long a reading's latest value is repeated in the rows after it.
+
+    `REPORT_HOLD_MULTIPLIER` times how often the reading is *stored*: the
+    slower of how often its Device sends and the reading's own throttle, since
+    a reading kept every five minutes from a Device sending every 44 s has a
+    value every five minutes.
+    """
+    spacing = max(float(expected_interval_s or 0.0), float(min_interval_s or 0.0), 1.0)
+    return timedelta(seconds=REPORT_HOLD_MULTIPLIER * spacing)
+
+
+def hold_latest(
+    shown: Sequence[float | None], latest: Sequence[float | None],
+    times: Sequence[datetime], limit: timedelta,
+) -> tuple[list[float | None], list[int | None]]:
+    """Each empty row given the latest reading before it, while that is recent.
+
+    `shown` is each row's own figure and `latest` the last reading taken in it
+    (None where none was). A row with no figure takes the latest reading of
+    the nearest earlier row that has one, if that row began no more than
+    `limit` before this one; otherwise it stays empty. Returned beside the
+    values: for each row filled this way, the row its value came from — so a
+    mark on that value travels with it — and None for every other row.
+
+    ⚠ The latest *reading*, never the earlier row's average or peak: what is
+    repeated is the last thing the Device said. And never forwards from a held
+    row — the age is always measured from a row a reading was taken in.
+    """
+    out = list(shown)
+    source: list[int | None] = [None] * len(out)
+    last: int | None = None
+    for index, value in enumerate(out):
+        if index < len(latest) and latest[index] is not None:
+            last = index
+        if value is not None or last is None:
+            continue
+        if last == index:
+            out[index] = latest[index]
+        elif times[index] - times[last] <= limit:
+            out[index] = latest[last]
+            source[index] = last
+    return out, source
 
 
 LABELS = {
@@ -263,6 +318,7 @@ class _Point:
     since: datetime | None
     opened: float   # the day's total before the step
     value: float    # ...and after it
+    day: date       # the Plant-local day it belongs to
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,11 +329,17 @@ class SinceMidnight:
     values: dict[Summary, list[float | None]]
     # Steps refused as a backwards step or a jump no Plant could make.
     refused: int
+    # Rows given the running total because nothing was read in them (`hold`).
+    held: int = 0
+    # Rows whose "change" is a refused step's own size — shown, marked, and
+    # counted in no total.
+    rejected_change: frozenset[int] = frozenset()
 
 
 def since_midnight(
     buckets: Sequence[CounterBucket], times: Sequence[datetime], interval: timedelta, *,
     width: timedelta, zone: ZoneInfo, now: datetime, max_rate_per_hour: float | None,
+    hold: timedelta = timedelta(0),
 ) -> SinceMidnight:
     """How far a lifetime register had advanced since its Plant's midnight, per row.
 
@@ -295,17 +357,42 @@ def since_midnight(
     their bucket's end; `width` is the bucket's). Under each summary a row has:
     `last` the day's total at its last reading, `max`/`min` the highest total
     and the lowest before a step, `avg` the mean of its totals, and `change`
-    the energy counted in it. A row with no step is undefined, never 0.0, and —
-    as in `changes` — so is the change of a row whose first step began in a
-    silence before it: a gap's energy is not lumped into the row after it.
+    the energy counted in it.
+
+    A row no step was counted in (27 Dec 2026, the user's decision — it was
+    always undefined, and an empty cell read as data the platform had lost):
+
+    * the register **was read** in it, but its step was refused — the day's
+      **running total** stands, since nothing more could be counted; its
+      `change` is the refused step's own size, listed in `rejected_change`
+      for the caller to mark, and in no total;
+    * **nothing was read** in it — the running total is repeated while the last
+      reading is no more than `hold` old and the same Plant-local day, with a
+      `change` of 0, counted in `held`; otherwise the row is undefined, never
+      0.0. A total is never carried across midnight: the register starts again.
+
+    The `change` of a row whose first step began in a silence longer than
+    `hold` before it is undefined, as in `changes`: a gap's energy is not
+    lumped into the row after it.
     """
     days: dict[date, list[CounterBucket]] = {}
     for bucket in sorted(buckets, key=lambda b: b.start):
         days.setdefault(bucket.start.astimezone(zone).date(), []).append(bucket)
 
     rows: list[list[_Point]] = [[] for _ in times]
+    # The Plant-local day of the last reading taken in each row; None where none was.
+    read_on: list[date | None] = [None] * len(times)
+    refused_size: dict[int, float] = {}
+    # What each day had reached before the table's first row: a period that
+    # starts at 10:00 still counts the morning, and a first row whose only step
+    # was refused must keep *that* total, not 0.
+    before: dict[date, float] = {}
     refused = 0
-    for day_buckets in days.values():
+    for day, day_buckets in days.items():
+        for bucket in day_buckets:
+            index = _row_of(bucket.start + width, times, interval, width)
+            if index is not None:
+                read_on[index] = day
         integral = integrate_counter(
             samples_from_buckets(day_buckets, width, now), max_rate_per_hour=max_rate_per_hour)
         refused += len(integral.anomalies)
@@ -314,25 +401,63 @@ def since_midnight(
             opened, total = total, total + step.amount
             index = _row_of(step.at, times, interval, width)
             if index is not None:
-                rows[index].append(_Point(step.since, opened, total))
+                rows[index].append(_Point(step.since, opened, total, day))
+            elif times and step.at < times[0] + width:
+                # Before the table: its bucket began before the first row, even
+                # where it ends after it (a period starting at 10:10 read from
+                # quarter-hour buckets). A step past the last row ends later.
+                before[day] = total
+        for anomaly in integral.anomalies:
+            index = _row_of(anomaly.at, times, interval, width)
+            if index is not None:
+                refused_size[index] = (
+                    refused_size.get(index, 0.0) + anomaly.to_value - anomaly.from_value)
 
     values: dict[Summary, list[float | None]] = {
         how: [] for how in ("last", "max", "min", "avg", "change")}
+
+    def every(total: float | None, change: float | None) -> None:
+        for how in ("last", "max", "min", "avg"):
+            values[how].append(total)
+        values["change"].append(change)
+
+    totals: dict[date, float] = dict(before)   # each day's running total, as rows go by
+    last_read: int | None = None         # the last row a reading was taken in
+    held = 0
+    rejected_change: set[int] = set()
     for index, points in enumerate(rows):
-        if not points:
-            for column in values.values():
-                column.append(None)
+        if points:
+            values["last"].append(points[-1].value)
+            values["max"].append(max(point.value for point in points))
+            values["min"].append(min(point.opened for point in points))
+            values["avg"].append(sum(point.value for point in points) / len(points))
+            first = points[0].since
+            after_a_gap = (first is not None and first < times[index]
+                           and (index == 0 or not rows[index - 1])
+                           and times[index] - first > hold)
+            values["change"].append(
+                None if after_a_gap else sum(point.value - point.opened for point in points))
+            totals[points[-1].day] = points[-1].value
+            last_read = index
             continue
-        values["last"].append(points[-1].value)
-        values["max"].append(max(point.value for point in points))
-        values["min"].append(min(point.opened for point in points))
-        values["avg"].append(sum(point.value for point in points) / len(points))
-        first = points[0].since
-        after_a_gap = (first is not None and first < times[index]
-                       and (index == 0 or not rows[index - 1]))
-        values["change"].append(
-            None if after_a_gap else sum(point.value - point.opened for point in points))
-    return SinceMidnight(values, refused)
+        day_read = read_on[index]
+        if day_read is not None:
+            # Read, and nothing counted: its only step was refused, or it is the
+            # day's first reading. The day's total so far stands.
+            size = refused_size.get(index)
+            if size is not None:
+                rejected_change.add(index)
+            every(totals.setdefault(day_read, 0.0), size)
+            last_read = index
+            continue
+        row_day = times[index].astimezone(zone).date()
+        if (last_read is not None and row_day in totals and read_on[last_read] == row_day
+                and times[index] - times[last_read] <= hold):
+            every(totals[row_day], 0.0)
+            held += 1
+            continue
+        every(None, None)
+    return SinceMidnight(values, refused, held, frozenset(rejected_change))
 
 
 def _row_of(

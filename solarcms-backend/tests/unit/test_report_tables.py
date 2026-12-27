@@ -395,6 +395,29 @@ class TestRendering:
         assert payload["columns"][0] == {"key": "date", "label": "Date", "kind": "date",
                                          "unit": "", "digits": 1}
 
+    def test_a_rejected_value_is_shown_marked_in_every_format(self) -> None:
+        # A custom report shows a value that arrived and was rejected where its
+        # row has nothing else — as text with a mark, so no spreadsheet adds it.
+        table = self._table()
+        day = next(i for i, row in enumerate(table.rows) if row["date"] == "2026-09-24")
+        key = table.columns[3].key
+        table.rejected.append((day, key))
+
+        rows = list(csv.reader(io.StringIO(render_csv(table))))
+        assert {row[0]: row for row in rows[1:]}["24-09-2026"][3] == "4800.0 *"
+
+        sheet = load_workbook(io.BytesIO(render_xlsx(table))).active
+        assert sheet is not None
+        assert sheet.cell(row=5 + day, column=4).value == "4,800.0 *"
+
+        assert "4,800.0 *</td>" in render_html(table)
+        assert to_payload(table, NOW)["rejected"] == [{"row": day, "key": key}]
+
+    def test_an_unmarked_table_renders_as_it_always_did(self) -> None:
+        table = self._table()
+        assert to_payload(table, NOW)["rejected"] == []
+        assert "*" not in render_csv(table)
+
 
 class TestTimedPeriod:
     """A custom range cut at clock times says which part of each day it read."""
